@@ -2,7 +2,7 @@ import { useEffect, useRef, useState, useCallback } from 'react';
 import { useParams, Link, useNavigate, useSearchParams } from 'react-router-dom';
 import { useEditorUi, setTool, setBrushSize, setShowGrid, cycleMirror, setRecolor, setSecondaryColor, setGradientMode, setGradientAngle, setGradientThickness, setGradientUseAngle, setSprayDensity, setSprayFalloff, setSprayOpacity, setFadeStrength, setFadeSoftness, setReplaceFrom, setReplaceTo, setReplaceTolerance, recordColor } from '../store/editor';
 import type { ToolId } from '../store/editor';
-import { useProject, canUndo, canRedo } from '../store/project';
+import { useProject, canUndo, canRedo, getActivePixels } from '../store/project';
 import { useClipboard } from '../store/clipboard';
 import type { CollabHostInfo, CollabTextureSync, TextureSource } from '@shared/types';
 import { CanvasViewport, type CanvasViewportHandle } from '../components/CanvasViewport';
@@ -193,11 +193,43 @@ export function Editor(): JSX.Element {
     const from = hexToTuple(ui.replaceFrom);
     const to = hexToTuple(ui.replaceTo);
     const selRect = texture.selection ?? undefined;
-    const pixels = new Uint8ClampedArray(texture.current);
+    const pixels = getActivePixels();
+    if (!pixels) return;
     const res = replaceColor(pixels, texture.width, texture.height, from, to, ui.replaceTolerance, selRect);
     if (res.changed > 0) {
       applyEdit(res.pixels, { x: 0, y: 0, w: texture.width, h: texture.height });
     }
+  }
+
+  /** Brush color for paint tools. On the heightmap/specular maps the brush
+   * paints the slider value (grayscale), never the picked color or the
+   * diffuse — only the active sibling map is touched. */
+  function brushTuple(fallbackHex: string): [number, number, number, number] {
+    const ui = useEditorUi.getState();
+    if (ui.activeMap === 'heightmap') {
+      const v = Math.max(0, Math.min(255, Math.round(ui.heightValue)));
+      return [v, v, v, 255];
+    }
+    if (ui.activeMap === 'specular') {
+      const v = Math.max(0, Math.min(255, Math.round(ui.specularValue)));
+      return [v, v, v, 255];
+    }
+    return hexToTuple(fallbackHex);
+  }
+
+  /** Erase on sibling maps paints opaque black (height 0 / no specular)
+   * instead of transparent, so maps stay fully opaque for export. */
+  function eraseOnMaps(
+    pixels: Uint8ClampedArray,
+    w: number,
+    h: number,
+    px: number,
+    py: number,
+    brush: number,
+  ): { x: number; y: number; w: number; h: number } | null {
+    const ui = useEditorUi.getState();
+    if (ui.activeMap === 'diffuse') return erasePixel(pixels, px, py, w, h, brush);
+    return paintPixel(pixels, px, py, w, h, [0, 0, 0, 255], brush);
   }
   const undo = useProject((s) => s.undo);
   const redo = useProject((s) => s.redo);
@@ -553,13 +585,17 @@ export function Editor(): JSX.Element {
       if (!ctx) return;
       ctx.drawImage(img, 0, 0);
       const data = ctx.getImageData(0, 0, img.width, img.height);
+      // Cap initial stamp size so a large photo does not produce a giant
+      // overlay canvas; 512 texture-px on the longest side keeps it usable.
+      const _maxDim = 512;
+      const _startScale = Math.min(1, _maxDim / Math.max(img.width, img.height));
       setStamp({
         pixels: new Uint8ClampedArray(data.data),
         width: img.width,
         height: img.height,
         x: 0,
         y: 0,
-        scale: 1,
+        scale: Math.round(_startScale * 100) / 100,
         rotation: 0,
         opacity: 1,
       });
@@ -657,7 +693,8 @@ export function Editor(): JSX.Element {
     if (!t || dots.length === 0) return;
     const from = hexToTuple(ui.primaryColor);
     const to = hexToTuple(ui.secondaryColor);
-    const pixels = new Uint8ClampedArray(t.current);
+    const pixels = getActivePixels();
+    if (!pixels) return;
     const r = gradientDots(
       pixels,
       t.width,
@@ -750,8 +787,9 @@ export function Editor(): JSX.Element {
       const sprayAt = (cx: number, cy: number): void => {
         const t = useProject.getState().texture;
         if (!t) return;
-        const pixels = new Uint8ClampedArray(t.current);
-        const tuple = hexToTuple(color);
+        const pixels = getActivePixels();
+        if (!pixels) return;
+        const tuple = brushTuple(color);
         const ui = useEditorUi.getState();
         const density = (ui.sprayDensity ?? 30) / 100;
         const falloff = (ui.sprayFalloff ?? 60) / 100;
@@ -769,13 +807,14 @@ export function Editor(): JSX.Element {
           pointer.current.drawing = true;
           pointer.current.last = e.pixel;
           beginStroke();
-          const pixels = new Uint8ClampedArray(texture.current);
-          const tuple = hexToTuple(color);
+          const pixels = getActivePixels();
+          if (!pixels) return;
+          const tuple = brushTuple(color);
           let rect: { x: number; y: number; w: number; h: number } | null = null;
           for (const [px, py] of applyMirror(e.pixel.x, e.pixel.y)) {
             let r: { x: number; y: number; w: number; h: number } | null = null;
             if (tool === 'eraser') {
-              r = erasePixel(pixels, px, py, texture.width, texture.height, brushSizeRef.current);
+              r = eraseOnMaps(pixels, texture.width, texture.height, px, py, brushSizeRef.current);
             } else {
               r = paintPixel(pixels, px, py, texture.width, texture.height, tuple, brushSizeRef.current);
             }
@@ -806,15 +845,16 @@ export function Editor(): JSX.Element {
             segments.push(e.shiftKey ? [[a, b], [c, d]] : bresenhamLine(a, b, c, d));
           }
           let combined: { x: number; y: number; w: number; h: number } | null = null;
-          const pixels = new Uint8ClampedArray(texture.current);
-          const tuple = hexToTuple(color);
+          const pixels = getActivePixels();
+          if (!pixels) return;
+          const tuple = brushTuple(color);
           for (const seg of segments) {
             for (const point of seg) {
               const px = point[0];
               const py = point[1];
               let r: { x: number; y: number; w: number; h: number } | null = null;
               if (tool === 'eraser') {
-                r = erasePixel(pixels, px, py, texture.width, texture.height, brushSizeRef.current);
+                r = eraseOnMaps(pixels, texture.width, texture.height, px, py, brushSizeRef.current);
               } else {
                 r = paintPixel(pixels, px, py, texture.width, texture.height, tuple, brushSizeRef.current);
               }
@@ -833,7 +873,8 @@ export function Editor(): JSX.Element {
           pointer.current.drawing = true;
           pointer.current.last = e.pixel;
           beginStroke();
-          const pixels = new Uint8ClampedArray(texture.current);
+          const pixels = getActivePixels();
+          if (!pixels) return;
           const ui = useEditorUi.getState();
           const strength = Math.max(1, Math.round(ui.fadeStrength * 2.55));
           const softness = ui.fadeSoftness / 100;
@@ -866,7 +907,8 @@ export function Editor(): JSX.Element {
             const d = mirrorY(e.pixel.y, h);
             segments.push(e.shiftKey ? [[a, b], [c, d]] : bresenhamLine(a, b, c, d));
           }
-          const pixels = new Uint8ClampedArray(texture.current);
+          const pixels = getActivePixels();
+          if (!pixels) return;
           const ui = useEditorUi.getState();
           const strength = Math.max(1, Math.round(ui.fadeStrength * 2.55));
           const softness = ui.fadeSoftness / 100;
@@ -906,8 +948,9 @@ export function Editor(): JSX.Element {
           shapeDragRef.current = null;
           if (drag) {
             const ui = useEditorUi.getState();
-            const pixels = new Uint8ClampedArray(texture.current);
-            const color = hexToTuple(primaryColorRef.current);
+            const pixels = getActivePixels();
+            if (!pixels) return;
+            const color = brushTuple(primaryColorRef.current);
             const rect = drawShape(pixels, texture.width, texture.height, {
               x: drag.start.x,
               y: drag.start.y,
@@ -950,8 +993,9 @@ export function Editor(): JSX.Element {
       } else if (tool === 'fill') {
         if (e.type === 'down') {
           // Apply fill at mirrored points; each fill produces its own rect
-          const pixels = new Uint8ClampedArray(texture.current);
-          const tuple = hexToTuple(color);
+          const pixels = getActivePixels();
+          if (!pixels) return;
+          const tuple = brushTuple(color);
           let combined: { x: number; y: number; w: number; h: number } | null = null;
           for (const [px, py] of applyMirror(e.pixel.x, e.pixel.y)) {
             const r = floodFill(pixels, texture.width, texture.height, px, py, tuple);
@@ -964,7 +1008,8 @@ export function Editor(): JSX.Element {
           pointer.current.drawing = true;
           pointer.current.last = e.pixel;
           beginStroke();
-          const pixels = new Uint8ClampedArray(texture.current);
+          const pixels = getActivePixels();
+          if (!pixels) return;
           const ui = useEditorUi.getState();
           const tint = hexToTuple(ui.primaryColor);
           const rect = shadePixels(
@@ -984,7 +1029,8 @@ export function Editor(): JSX.Element {
           const linePts = e.shiftKey
             ? [[last.x, last.y], [e.pixel.x, e.pixel.y]] as Array<[number, number]>
             : bresenhamLine(last.x, last.y, e.pixel.x, e.pixel.y);
-          const pixels = new Uint8ClampedArray(texture.current);
+          const pixels = getActivePixels();
+          if (!pixels) return;
           const ui = useEditorUi.getState();
           const tint = hexToTuple(ui.primaryColor);
           let combined: { x: number; y: number; w: number; h: number } | null = null;
@@ -1046,7 +1092,8 @@ export function Editor(): JSX.Element {
             const pt = gradientPathRef.current[0];
             gradientPathRef.current = [];
             if (!pt) return;
-            const pixels = new Uint8ClampedArray(texture.current);
+            const pixels = getActivePixels();
+            if (!pixels) return;
             // Thickness controls the point radius (0 means "fill to edges").
             const radius = ui.gradientThickness > 1 ? Math.max(1, Math.floor(ui.gradientThickness / 2)) : undefined;
             let combined: { x: number; y: number; w: number; h: number } | null = null;
@@ -1062,7 +1109,8 @@ export function Editor(): JSX.Element {
           if (ui.gradientMode === 'rectangle') {
             const sel = texture.selection;
             if (!sel) return;
-            const pixels = new Uint8ClampedArray(texture.current);
+            const pixels = getActivePixels();
+            if (!pixels) return;
             let combined: { x: number; y: number; w: number; h: number } | null = null;
             for (const r of mirrorRect(sel, ui.mirror, texture.width, texture.height)) {
               const rr = ui.gradientUseAngle
@@ -1078,7 +1126,8 @@ export function Editor(): JSX.Element {
           const path = gradientPathRef.current;
           gradientPathRef.current = [];
           if (path.length < 2) return;
-          const pixels = new Uint8ClampedArray(texture.current);
+          const pixels = getActivePixels();
+          if (!pixels) return;
           const selRect = texture.selection ?? undefined;
           const thickness = ui.gradientThickness;
           let combined: { x: number; y: number; w: number; h: number } | null = null;
@@ -1095,7 +1144,8 @@ export function Editor(): JSX.Element {
           pointer.current.drawing = true;
           pointer.current.last = e.pixel;
           beginStroke();
-          const pixels = new Uint8ClampedArray(texture.current);
+          const pixels = getActivePixels();
+          if (!pixels) return;
           let combined: { x: number; y: number; w: number; h: number } | null = null;
           for (const [px, py] of applyMirror(e.pixel.x, e.pixel.y)) {
             const r = smushPixels(pixels, texture.width, texture.height, px, py, brushSizeRef.current, 0.6);
@@ -1107,7 +1157,8 @@ export function Editor(): JSX.Element {
           const linePts = e.shiftKey
             ? ([[last.x, last.y], [e.pixel.x, e.pixel.y]] as Array<[number, number]>)
             : bresenhamLine(last.x, last.y, e.pixel.x, e.pixel.y);
-          const pixels = new Uint8ClampedArray(texture.current);
+          const pixels = getActivePixels();
+          if (!pixels) return;
           let combined: { x: number; y: number; w: number; h: number } | null = null;
           for (const vp of mirrorPath(linePts.map((p) => ({ x: p[0], y: p[1] })))) {
             for (const pt of vp) {
@@ -1124,10 +1175,22 @@ export function Editor(): JSX.Element {
         }
       } else if (tool === 'eyedropper') {
         if (e.type === 'down') {
-          const px = getPixel(texture.current, e.pixel.x, e.pixel.y, texture.width);
-          const hex = rgbaToHex({ r: px[0], g: px[1], b: px[2], a: px[3] });
-          useEditorUi.setState({ primaryColor: hex });
-          recordColor(hex);
+          const src = getActivePixels();
+          if (!src) return;
+          const px = getPixel(src, e.pixel.x, e.pixel.y, texture.width);
+          const ui = useEditorUi.getState();
+          if (ui.activeMap === 'heightmap' || ui.activeMap === 'specular') {
+            const v = Math.round((px[0] + px[1] + px[2]) / 3);
+            if (ui.activeMap === 'heightmap') {
+              useEditorUi.setState({ heightValue: v });
+            } else {
+              useEditorUi.setState({ specularValue: v });
+            }
+          } else {
+            const hex = rgbaToHex({ r: px[0], g: px[1], b: px[2], a: px[3] });
+            useEditorUi.setState({ primaryColor: hex });
+            recordColor(hex);
+          }
         }
       } else if (tool === 'select') {
         if (!texture) return;
@@ -1177,7 +1240,8 @@ export function Editor(): JSX.Element {
             // Also restore the original pixel region to background,
             // then paste the backed-up pixels at the new location.
             if (m.originalBackup) {
-              const pixels = new Uint8ClampedArray(texture.current);
+              const pixels = getActivePixels();
+              if (!pixels) return;
               // Restore original region first (so we don't leave ghost pixels at old spot)
               for (let y = 0; y < m.originalRect.h; y++) {
                 for (let x = 0; x < m.originalRect.w; x++) {
@@ -1350,7 +1414,8 @@ export function Editor(): JSX.Element {
                 }
               }
               // Clear the original region + paste the resized region.
-              const pixels = new Uint8ClampedArray(texture.current);
+              const pixels = getActivePixels();
+              if (!pixels) return;
               clearRect(pixels, texture.width, oldSel.x, oldSel.y, oldSel.w, oldSel.h);
               // Stamp resized pixels at newSel position
               for (let dy = 0; dy < newH; dy++) {
@@ -1418,7 +1483,9 @@ export function Editor(): JSX.Element {
         e.preventDefault();
         const sel = texture.selection;
         if (sel) {
-          const clip = copyRect(texture.current, texture.width, sel.x, sel.y, sel.w, sel.h);
+          const src = getActivePixels();
+          if (!src) return;
+          const clip = copyRect(src, texture.width, sel.x, sel.y, sel.w, sel.h);
           useClipboard.getState().add({ pixels: clip, width: sel.w, height: sel.h });
         }
         return;
@@ -1995,26 +2062,27 @@ export function Editor(): JSX.Element {
             zoom={zoom}
             onChange={(next) => setStamp((s) => (s ? { ...s, ...next } : s))}
             onCommit={() => {
-              // Apply stamp: rotate the source, then paste into texture
               const rotated = rotateStamp(stamp);
               if (rotated) {
-                const pixels = new Uint8ClampedArray(texture.current);
-                const scaledW = Math.round(rotated.width * stamp.scale);
-                const scaledH = Math.round(rotated.height * stamp.scale);
-                const scaled =
-                  scaledW === rotated.width && scaledH === rotated.height
-                    ? rotated.pixels
-                    : rescaleViaCanvas(rotated.pixels, rotated.width, rotated.height, scaledW, scaledH);
-                const tint = applyStampOpacity(scaled, scaledW, scaledH, stamp.opacity);
-                const rect = pasteRect(pixels, texture.width, texture.height, tint, scaledW, scaledH, stamp.x, stamp.y);
-                if (rect) applyEdit(pixels, rect);
+                const pixels = getActivePixels();
+                if (pixels) {
+                  const scaledW = Math.round(rotated.width * stamp.scale);
+                  const scaledH = Math.round(rotated.height * stamp.scale);
+                  const scaled =
+                    scaledW === rotated.width && scaledH === rotated.height
+                      ? rotated.pixels
+                      : rescaleViaCanvas(rotated.pixels, rotated.width, rotated.height, scaledW, scaledH);
+                  const tint = applyStampOpacity(scaled, scaledW, scaledH, stamp.opacity);
+                  const rect = pasteRect(pixels, texture.width, texture.height, tint, scaledW, scaledH, stamp.x, stamp.y);
+                  if (rect) applyEdit(pixels, rect);
+                }
               }
               setStamp(null);
             }}
             onCancel={() => setStamp(null)}
           />
         )}
-        {!texture && (
+{!texture && (
           <div className="empty-state">
             <h2>{t('editor.canvas.empty.title')}</h2>
             <p>{t('editor.canvas.empty.body')}</p>
@@ -2155,17 +2223,6 @@ export function Editor(): JSX.Element {
             </>
           )}
           <div className="brush-size-row">
-            <div className="brush-preview">
-              <div
-                className="brush-square"
-                style={{
-                  left: `${12 - brushSize * 2}px`,
-                  top: `${12 - brushSize * 2}px`,
-                  width: `${Math.max(2, brushSize * 4)}px`,
-                  height: `${Math.max(2, brushSize * 4)}px`,
-                }}
-              />
-            </div>
             <input
               className="brush-input"
               type="number"
@@ -2335,8 +2392,15 @@ export function Editor(): JSX.Element {
               onApply={() => {
                 if (!texture) return;
                 const opts = useEditorUi.getState().recolor;
-                const next = recolorPixels(texture.current, texture.width, texture.height, opts);
-                const rect = { x: 0, y: 0, w: texture.width, h: texture.height };
+                const src = getActivePixels();
+                if (!src) return;
+                // Selection-bound recolor: when a selection exists, only
+                // pixels inside it are touched. Otherwise the whole texture.
+                const sel = texture.selection;
+                const rect = sel
+                  ? { x: sel.x, y: sel.y, w: sel.w, h: sel.h }
+                  : { x: 0, y: 0, w: texture.width, h: texture.height };
+                const next = recolorPixels(src, texture.width, texture.height, opts, rect);
                 applyEdit(next, rect);
                 // After applying, reset the recolor panel state to defaults
                 useEditorUi.getState();

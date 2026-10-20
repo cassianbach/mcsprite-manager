@@ -1,6 +1,6 @@
 import { useEffect, useRef, useMemo } from 'react';
 import { useEditorUi, setRecolor, resetRecolor } from '../store/editor';
-import { useProject } from '../store/project';
+import { useProject, getActivePixels } from '../store/project';
 import { recolorPixels } from '../lib/canvas';
 import { Button } from './Button';
 import { useTranslate } from '../i18n';
@@ -13,12 +13,15 @@ interface Props {
 export function RecolorPanel({ onApply }: Props): JSX.Element {
   const t = useTranslate();
   const recolor = useEditorUi((s) => s.recolor);
+  const activeMap = useEditorUi((s) => s.activeMap);
   const texture = useProject((s) => s.texture);
   const previewRef = useRef<HTMLCanvasElement>(null);
 
   const previewDataUrl = useMemo(() => {
     if (!texture) return null;
-    const out = recolorPixels(texture.current, texture.width, texture.height, recolor);
+    const src = getActivePixels();
+    if (!src) return null;
+    const out = recolorPixels(src, texture.width, texture.height, recolor);
     // Render to an offscreen canvas, encode as data URL
     const c = document.createElement('canvas');
     c.width = texture.width;
@@ -27,7 +30,7 @@ export function RecolorPanel({ onApply }: Props): JSX.Element {
     if (!ctx) return null;
     ctx.putImageData(new ImageData(new Uint8ClampedArray(out), texture.width, texture.height), 0, 0);
     return c.toDataURL();
-  }, [texture, recolor]);
+  }, [texture, recolor, activeMap]);
 
   useEffect(() => {
     void previewRef;

@@ -15,6 +15,7 @@ import type {
   AddTextureResult,
   CollabHostInfo,
   UpdateInfo,
+  LoadedTexture,
 } from '../shared/types';
 import type { ImportSession } from './projectStore';
 import {
@@ -40,12 +41,18 @@ import {
   writeStudioData,
   addVanillaTexture,
   encodeStudioPng,
+  importTextureMap,
+  createBlankMap,
 } from './projectStore';
 import * as userLibrary from './userLibrary';
 import * as auth from './auth';
 import * as community from './community';
 import { startCollabServer, stopCollabServer, getLanAddress } from './collabServer';
 import { writeAppIconSet } from './logoRaster';
+
+// Raise the V8 heap ceiling so the renderer can cache more pixel buffers in
+// memory and avoid GC pauses during editing (trading memory for less lag).
+app.commandLine.appendSwitch('js-flags', '--max-old-space-size=4096');
 
 const importSessions = new Map<string, ImportSession>();
 
@@ -222,6 +229,21 @@ function registerIpc(): void {
     IPC.textures.save,
     (_e, projectId: string, textureId: string, pngBytes: Uint8Array) =>
       saveProjectTexture(projectId, textureId, Buffer.from(pngBytes)),
+  );
+  ipcMain.handle(
+    IPC.textures.importMap,
+    (
+      _e,
+      projectId: string,
+      textureId: string,
+      kind: 'heightmap' | 'specular',
+      pngBytes: Uint8Array,
+    ): Promise<LoadedTexture> => importTextureMap(projectId, textureId, kind, Buffer.from(pngBytes)),
+  );
+  ipcMain.handle(
+    IPC.textures.createBlankMap,
+    (_e, projectId: string, textureId: string, kind: 'heightmap' | 'specular'): Promise<LoadedTexture | null> =>
+      createBlankMap(projectId, textureId, kind),
   );
   ipcMain.handle(
     IPC.textures.savePixels,

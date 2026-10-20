@@ -1,8 +1,9 @@
 import { create } from 'zustand';
 import { immer } from 'zustand/middleware/immer';
-import type { HistoryEntry, AnimationStrip, Frame } from '@shared/types';
+import type { HistoryEntry, AnimationStrip, Frame, TextureMapKind } from '@shared/types';
 import { copyRect, clearRect, pasteRect, transformPixels, type TransformOp } from '../lib/canvas';
 import { useClipboard } from './clipboard';
+import { setActiveMap, useEditorUi } from './editor';
 
 const HISTORY_LIMIT = 50;
 
@@ -21,6 +22,10 @@ interface ActiveTexture {
   baseFrames: Frame[];
   animation?: AnimationStrip;
   currentFrameIndex: number;
+  /** True when the texture has at least one heightmap frame. */
+  hasHeightmap: boolean;
+  /** True when the texture has at least one specular frame. */
+  hasSpecular: boolean;
   modified: boolean;
   history: HistoryEntry[];
   redoStack: HistoryEntry[];
@@ -35,6 +40,107 @@ interface ActiveTexture {
     current: Uint8ClampedArray;
     frames: Frame[] | null;
   } | null;
+}
+
+/** Resolve the mutable frame object backing the current view. For animated
+ * textures this is `animation.frames[currentFrameIndex]`; for static textures
+ * it is `baseFrames[0]` (which also carries static sibling maps). */
+function activeFrame(t: ActiveTexture): Frame | null {
+  if (t.animation) return t.animation.frames[t.currentFrameIndex] ?? null;
+  return t.baseFrames[0] ?? null;
+}
+
+/** Read the RGBA buffer of the *currently active map* (diffuse / heightmap /
+ * specular) for the current frame. Returns the diffuse `current` buffer when
+ * the active map is absent (no map loaded). The active map is read from the
+ * editor UI store so it cannot drift from the user's tab selection. */
+function readActiveMap(t: ActiveTexture): Uint8ClampedArray {
+  const frame = activeFrame(t);
+  const map = useEditorUi.getState().activeMap;
+  if (map === 'heightmap' && frame?.heightmap) return frame.heightmap;
+  if (map === 'specular' && frame?.specular) return frame.specular;
+  return t.current;
+}
+
+/** Clone the RGBA buffer of the active map for the active frame, or null if
+ * the active map is a missing sibling. Diffuse always clones. */
+function cloneActiveMap(t: ActiveTexture): Uint8ClampedArray | null {
+  const map = useEditorUi.getState().activeMap;
+  if (map === 'diffuse') return new Uint8ClampedArray(t.current);
+  const frame = activeFrame(t);
+  if (map === 'heightmap') return frame?.heightmap ? new Uint8ClampedArray(frame.heightmap) : null;
+  if (map === 'specular') return frame?.specular ? new Uint8ClampedArray(frame.specular) : null;
+  return null;
+}
+
+/** Write `next` back to the *currently active map* on the active frame. Returns
+ * true if a write happened (so the caller knows whether to record history). */
+function writeActiveMap(t: ActiveTexture, next: Uint8ClampedArray): boolean {
+  const frame = activeFrame(t);
+  const map = useEditorUi.getState().activeMap;
+  if (map === 'diffuse') {
+    t.current = new Uint8ClampedArray(next);
+    if (frame) frame.pixels = new Uint8ClampedArray(next);
+    return true;
+  }
+  if (map === 'heightmap') {
+    if (!frame) return false;
+    frame.heightmap = new Uint8ClampedArray(next);
+    return true;
+  }
+  if (map === 'specular') {
+    if (!frame) return false;
+    frame.specular = new Uint8ClampedArray(next);
+    return true;
+  }
+  return false;
+}
+
+/** Build the map-snapshot fields for a HistoryEntry from a snapshot of the
+ * active map. Returns partial fields; the rest of the entry is the caller's. */
+function entryMapFields(
+  _t: ActiveTexture,
+  before: Uint8ClampedArray | null,
+  after: Uint8ClampedArray | null,
+): Pick<HistoryEntry, 'heightmapBefore' | 'heightmapAfter' | 'specularBefore' | 'specularAfter'> {
+  const map = useEditorUi.getState().activeMap;
+  return {
+    heightmapBefore: map === 'heightmap' ? before : null,
+    heightmapAfter: map === 'heightmap' ? after : null,
+    specularBefore: map === 'specular' ? before : null,
+    specularAfter: map === 'specular' ? after : null,
+  };
+}
+
+/** Apply a HistoryEntry's diffuse/map snapshots to the active frame. Diffuse
+ * always restores; map fields restore only if the entry recorded them for the
+ * currently active map. */
+function applyEntry(t: ActiveTexture, e: HistoryEntry, useAfter: boolean): void {
+  const frame = activeFrame(t);
+  // Diffuse — always
+  const diffuse = useAfter ? e.after : e.before;
+  t.current = new Uint8ClampedArray(diffuse);
+  if (frame) frame.pixels = new Uint8ClampedArray(diffuse);
+  // Active map — if the entry recorded it, restore that map's snapshot too.
+  const map = useEditorUi.getState().activeMap;
+  if (map === 'heightmap') {
+    const snap = useAfter ? e.heightmapAfter : e.heightmapBefore;
+    if (snap && frame) frame.heightmap = new Uint8ClampedArray(snap);
+  } else if (map === 'specular') {
+    const snap = useAfter ? e.specularAfter : e.specularBefore;
+    if (snap && frame) frame.specular = new Uint8ClampedArray(snap);
+  }
+}
+
+/** Public helper for paint entry points: clone the active map's pixels for
+ * the current frame. Returns null when a map-mode is selected but the
+ * sibling map is not loaded yet — the brush then becomes a no-op so it
+ * never accidentally paints the diffuse with the slider value. */
+export function getActivePixels(): Uint8ClampedArray | null {
+  const t = useProject.getState().texture;
+  if (!t) return null;
+  if (cloneActiveMap(t) === null) return null;
+  return new Uint8ClampedArray(readActiveMap(t));
 }
 
 interface SaveState {
@@ -58,6 +164,8 @@ interface ProjectStore {
     base: Uint8ClampedArray;
     modified: boolean;
     animation?: AnimationStrip;
+    heightmapFrames?: (Uint8ClampedArray | null)[] | null;
+    specularFrames?: (Uint8ClampedArray | null)[] | null;
   }) => void;
   close: () => void;
 
@@ -75,6 +183,8 @@ interface ProjectStore {
   reset: () => void;
 
   setActivePixels: (pixels: Uint8ClampedArray) => void;
+  /** Switch which sibling map (diffuse / heightmap / specular) the paint tools paint on. */
+  setActiveMap: (map: TextureMapKind) => void;
   /** Resize the active texture in place. Records history. */
   resize: (newPixels: Uint8ClampedArray, newWidth: number, newHeight: number) => void;
   /** Rename the active texture's display name + path. */
@@ -105,6 +215,19 @@ interface ProjectStore {
   /** Paste the active clipboard slot at the selection origin. If selection is null, paste at (0,0). */
   pasteAtSelection: () => void;
 
+  /** Replace a sibling texture map (heightmap / specular). Writes
+   * `<textureId>_<kind>.png` next to the diffuse PNG and reloads the active
+   * texture so the new map becomes selectable in the canvas. */
+  importMap: (
+    kind: 'heightmap' | 'specular',
+    pngBytes: Uint8Array,
+  ) => Promise<void>;
+
+  /** Auto-create a missing sibling map seeded from the diffuse PNG, reload,
+   * and switch the canvas to it. Used when the user clicks a map tab that
+   * does not exist yet. */
+  createBlankMap: (kind: 'heightmap' | 'specular') => Promise<void>;
+
   saveNow: () => Promise<void>;
 
   /** Revert the texture to the snapshot taken at the last successful Save. */
@@ -120,6 +243,8 @@ let strokeBefore: Uint8ClampedArray | null = null;
 let strokeRect: { x: number; y: number; w: number; h: number } | null = null;
 let strokeFrameIndex = 0;
 let strokeActive = false;
+let strokeMapBefore: Uint8ClampedArray | null = null;
+let strokeActiveMap: TextureMapKind = 'diffuse';
 
 function unionRectLocal(
   a: { x: number; y: number; w: number; h: number } | null,
@@ -144,6 +269,36 @@ export const useProject = create<ProjectStore>()(
       const defaultTicks = animation?.defaultFrameTicks ?? 2;
       const startFrame = animation && animation.frames.length > 0 ? animation.frames[0] : null;
       const current = startFrame ? new Uint8ClampedArray(startFrame.pixels) : new Uint8ClampedArray(tex.pixels);
+
+      // Build per-frame map snapshots from the IPC payload (heightmapFrames
+      // and specularFrames are parallel to the diffuse frames; null entries mean
+      // "no map for this frame"). Static textures fall back to a 1-frame array.
+      const hMaps = tex.heightmapFrames ?? null;
+      const sMaps = tex.specularFrames ?? null;
+      const hasHeightmap = !!(hMaps && hMaps.some((m) => !!m));
+      const hasSpecular = !!(sMaps && sMaps.some((m) => !!m));
+
+      function buildBaseFrames(): Frame[] {
+        if (animation) {
+          return animation.frames.map((f, i) => ({
+            pixels: new Uint8ClampedArray(f.pixels),
+            tickDuration: f.tickDuration,
+            ...(f.heightmap ? { heightmap: new Uint8ClampedArray(f.heightmap) } : {}),
+            ...(hMaps && hMaps[i] && !f.heightmap ? { heightmap: new Uint8ClampedArray(hMaps[i]!) } : {}),
+            ...(f.specular ? { specular: new Uint8ClampedArray(f.specular) } : {}),
+            ...(sMaps && sMaps[i] && !f.specular ? { specular: new Uint8ClampedArray(sMaps[i]!) } : {}),
+          }));
+        }
+        // Static texture: a single base frame carrying diffuse + maps so the
+        // active-map helpers work without an animation strip.
+        return [{
+          pixels: new Uint8ClampedArray(tex.base),
+          tickDuration: defaultTicks,
+          ...(hMaps && hMaps[0] ? { heightmap: new Uint8ClampedArray(hMaps[0]!) } : {}),
+          ...(sMaps && sMaps[0] ? { specular: new Uint8ClampedArray(sMaps[0]!) } : {}),
+        }];
+      }
+
       const t: ActiveTexture = {
         id: tex.textureId,
         source: tex.source,
@@ -153,12 +308,18 @@ export const useProject = create<ProjectStore>()(
         height: tex.height,
         base: new Uint8ClampedArray(tex.base),
         current,
-        baseFrames: animation
-          ? animation.frames.map((f) => ({ pixels: new Uint8ClampedArray(f.pixels), tickDuration: f.tickDuration }))
-          : [{ pixels: new Uint8ClampedArray(tex.base), tickDuration: defaultTicks }],
+        baseFrames: buildBaseFrames(),
         animation: animation
           ? {
               ...animation,
+              // Merge map frames into each Frame entry so animation.frames[i]
+              // already carries the maps for the canvas viewport / paint ops.
+              frames: animation.frames.map((f, i) => ({
+                pixels: f.pixels,
+                tickDuration: f.tickDuration,
+                ...(hMaps && hMaps[i] ? { heightmap: new Uint8ClampedArray(hMaps[i]!) } : {}),
+                ...(sMaps && sMaps[i] ? { specular: new Uint8ClampedArray(sMaps[i]!) } : {}),
+              })),
               ...(tex.animation?.frameList ? { frameList: tex.animation.frameList } : {}),
               ...(typeof tex.animation?.frameWidth === 'number' && tex.animation?.frameWidth > 0
                 ? { frameWidth: tex.animation.frameWidth }
@@ -169,6 +330,8 @@ export const useProject = create<ProjectStore>()(
             }
           : undefined,
         currentFrameIndex: 0,
+        hasHeightmap,
+        hasSpecular,
         modified: tex.modified,
         history: [],
         redoStack: [],
@@ -192,13 +355,63 @@ export const useProject = create<ProjectStore>()(
       });
     },
 
+    importMap: async (kind, pngBytes) => {
+      const { projectId, texture } = get();
+      if (!projectId || !texture) return;
+      const texId = texture.id;
+      const loaded = await window.api.textures.importMap(projectId, texId, kind, pngBytes);
+      // Re-init the active texture from the loaded payload so the new map
+      // is visible without an extra reload.
+      get().load(projectId, {
+        textureId: loaded.textureId,
+        source: loaded.source,
+        name: loaded.name,
+        path: loaded.path,
+        width: loaded.width,
+        height: loaded.height,
+        pixels: loaded.pixels,
+        base: loaded.base,
+        modified: loaded.modified,
+        animation: loaded.animation,
+        heightmapFrames: loaded.heightmapFrames,
+        specularFrames: loaded.specularFrames,
+      });
+      // Auto-switch to the freshly imported map so the user immediately sees it.
+      setActiveMap(kind);
+    },
+
+    createBlankMap: async (kind) => {
+      const { projectId, texture } = get();
+      if (!projectId || !texture) return;
+      const texId = texture.id;
+      const loaded = await window.api.textures.createBlankMap(projectId, texId, kind);
+      if (!loaded) return;
+      get().load(projectId, {
+        textureId: loaded.textureId,
+        source: loaded.source,
+        name: loaded.name,
+        path: loaded.path,
+        width: loaded.width,
+        height: loaded.height,
+        pixels: loaded.pixels,
+        base: loaded.base,
+        modified: loaded.modified,
+        animation: loaded.animation,
+        heightmapFrames: loaded.heightmapFrames,
+        specularFrames: loaded.specularFrames,
+      });
+      setActiveMap(kind);
+    },
+
     applyEdit: (next, rect) => {
       const t = get().texture;
       if (!t) return;
-      const before = new Uint8ClampedArray(t.current);
+      const beforeDiffuse = new Uint8ClampedArray(t.current);
+      const mapBefore = cloneActiveMap(t);
       const entry: HistoryEntry = {
-        before,
+        before: beforeDiffuse,
         after: new Uint8ClampedArray(next),
+        ...entryMapFields(t, mapBefore, mapBefore === null ? null : new Uint8ClampedArray(next)),
         rect,
         frameIndex: t.currentFrameIndex,
       };
@@ -207,11 +420,8 @@ export const useProject = create<ProjectStore>()(
         s.texture.history.push(entry);
         if (s.texture.history.length > HISTORY_LIMIT) s.texture.history.shift();
         s.texture.redoStack.length = 0;
-        s.texture.current = new Uint8ClampedArray(next);
-        // Write into the active frame too (if animated)
-        if (s.texture.animation) {
-          s.texture.animation.frames[s.texture.currentFrameIndex].pixels = new Uint8ClampedArray(next);
-        }
+        // Write into the active map on the active frame.
+        writeActiveMap(s.texture, next);
         s.texture.modified = true;
         s.save = { status: 'dirty', lastSavedAt: s.save.lastSavedAt };
       });
@@ -223,8 +433,10 @@ export const useProject = create<ProjectStore>()(
       if (!t) return;
       strokeActive = true;
       strokeBefore = new Uint8ClampedArray(t.current);
+      strokeMapBefore = cloneActiveMap(t);
       strokeRect = null;
       strokeFrameIndex = t.currentFrameIndex;
+      strokeActiveMap = useEditorUi.getState().activeMap;
       set((s) => {
         if (s.texture) s.texture.redoStack.length = 0;
       });
@@ -235,10 +447,7 @@ export const useProject = create<ProjectStore>()(
       if (!t) return;
       set((s) => {
         if (!s.texture) return;
-        s.texture.current = new Uint8ClampedArray(next);
-        if (s.texture.animation) {
-          s.texture.animation.frames[s.texture.currentFrameIndex].pixels = new Uint8ClampedArray(next);
-        }
+        writeActiveMap(s.texture, next);
         s.texture.modified = true;
         s.save = { status: 'dirty', lastSavedAt: s.save.lastSavedAt };
       });
@@ -252,15 +461,24 @@ export const useProject = create<ProjectStore>()(
       if (!strokeActive || !strokeBefore) {
         strokeActive = false;
         strokeBefore = null;
+        strokeMapBefore = null;
         strokeRect = null;
+        strokeActiveMap = 'diffuse';
         return;
       }
       const before = strokeBefore;
       const after = new Uint8ClampedArray(t.current);
       const isNoop = pixelsEqual(before, after);
+      const mapBeforeSnap = strokeMapBefore;
+      const mapAfterSnap = mapBeforeSnap === null ? null : new Uint8ClampedArray(t.current);
       const entry: HistoryEntry = {
         before,
         after,
+        ...entryMapFields(
+          { ...t, activeMap: strokeActiveMap } as ActiveTexture,
+          mapBeforeSnap,
+          mapAfterSnap,
+        ),
         rect: strokeRect ?? { x: 0, y: 0, w: t.width, h: t.height },
         frameIndex: strokeFrameIndex,
       };
@@ -274,7 +492,9 @@ export const useProject = create<ProjectStore>()(
       });
       strokeActive = false;
       strokeBefore = null;
+      strokeMapBefore = null;
       strokeRect = null;
+      strokeActiveMap = 'diffuse';
       scheduleSave(get);
     },
 
@@ -288,15 +508,8 @@ export const useProject = create<ProjectStore>()(
         // Switch to the frame the entry was on, in case user edited another frame mid-undo
         if (s.texture.animation && last.frameIndex !== s.texture.currentFrameIndex) {
           s.texture.currentFrameIndex = last.frameIndex;
-          s.texture.current = new Uint8ClampedArray(
-            s.texture.animation.frames[last.frameIndex].pixels,
-          );
-        } else {
-          s.texture.current = new Uint8ClampedArray(last.before);
-          if (s.texture.animation) {
-            s.texture.animation.frames[s.texture.currentFrameIndex].pixels = new Uint8ClampedArray(last.before);
-          }
         }
+        applyEntry(s.texture, last, /* useAfter */ false);
         s.texture.modified = s.texture.history.length > 0 || !framesMatchBase(s.texture);
         s.save = { status: 'dirty', lastSavedAt: s.save.lastSavedAt };
       });
@@ -312,15 +525,8 @@ export const useProject = create<ProjectStore>()(
         s.texture.history.push(next);
         if (s.texture.animation && next.frameIndex !== s.texture.currentFrameIndex) {
           s.texture.currentFrameIndex = next.frameIndex;
-          s.texture.current = new Uint8ClampedArray(
-            s.texture.animation.frames[next.frameIndex].pixels,
-          );
-        } else {
-          s.texture.current = new Uint8ClampedArray(next.after);
-          if (s.texture.animation) {
-            s.texture.animation.frames[s.texture.currentFrameIndex].pixels = new Uint8ClampedArray(next.after);
-          }
         }
+        applyEntry(s.texture, next, /* useAfter */ true);
         s.texture.modified = !framesMatchBase(s.texture);
         s.save = { status: 'dirty', lastSavedAt: s.save.lastSavedAt };
       });
@@ -335,6 +541,7 @@ export const useProject = create<ProjectStore>()(
       const entry: HistoryEntry = {
         before,
         after: new Uint8ClampedArray(fresh),
+        ...entryMapFields(t, cloneActiveMap(t), null),
         rect: { x: 0, y: 0, w: t.width, h: t.height },
         frameIndex: t.currentFrameIndex,
       };
@@ -343,21 +550,23 @@ export const useProject = create<ProjectStore>()(
         s.texture.history.push(entry);
         if (s.texture.history.length > HISTORY_LIMIT) s.texture.history.shift();
         s.texture.redoStack.length = 0;
-        s.texture.current = fresh;
-        // Reset all frames back to their original
+        // Reset all frames back to their original (diffuse + any maps).
         if (s.texture.animation && s.texture.baseFrames.length > 0) {
           for (let i = 0; i < s.texture.animation.frames.length; i++) {
             const bf = s.texture.baseFrames[i];
             s.texture.animation.frames[i].pixels = new Uint8ClampedArray(
               bf ? bf.pixels : s.texture.base,
             );
+            if (bf?.heightmap) s.texture.animation.frames[i].heightmap = new Uint8ClampedArray(bf.heightmap);
+            if (bf?.specular) s.texture.animation.frames[i].specular = new Uint8ClampedArray(bf.specular);
           }
-          // Re-sync `current` to the active frame so the canvas and the frames
-          // panel stay consistent (otherwise `current` is stuck on frame 0).
-          s.texture.current = new Uint8ClampedArray(
-            s.texture.animation.frames[s.texture.currentFrameIndex]?.pixels ?? fresh,
-          );
         }
+        s.texture.current = fresh;
+        // Re-sync `current` to the active frame so the canvas and the frames
+        // panel stay consistent (otherwise `current` is stuck on frame 0).
+        s.texture.current = new Uint8ClampedArray(
+          s.texture.animation?.frames[s.texture.currentFrameIndex]?.pixels ?? fresh,
+        );
         s.texture.modified = false;
         s.save = { status: 'dirty', lastSavedAt: s.save.lastSavedAt };
       });
@@ -374,13 +583,30 @@ export const useProject = create<ProjectStore>()(
       });
     },
 
+    setActiveMap: (map) => {
+      set((s) => {
+        if (!s.texture) return;
+        // Validate the choice: if the requested map isn't present on the active
+        // frame, fall back to diffuse. This avoids the canvas going blank when
+        // the user clicks a map tab on a texture without that map.
+        const frame = s.texture.animation?.frames[s.texture.currentFrameIndex];
+        if (map === 'heightmap' && !frame?.heightmap) map = 'diffuse';
+        if (map === 'specular' && !frame?.specular) map = 'diffuse';
+        // activeMap is now driven by the editor UI store; the project store
+        // only holds the texture buffers. Nothing else to do here.
+      });
+    },
+
     resize: (newPixels, newWidth, newHeight) => {
       const t = get().texture;
       if (!t) return;
       const before = new Uint8ClampedArray(t.current);
+      // Snapshot active map before resize (so undo restores it).
+      const mapBefore = cloneActiveMap(t);
       const entry: HistoryEntry = {
         before,
         after: new Uint8ClampedArray(newPixels),
+        ...entryMapFields(t, mapBefore, null),
         rect: { x: 0, y: 0, w: t.width, h: t.height },
         frameIndex: t.currentFrameIndex,
       };
@@ -393,22 +619,29 @@ export const useProject = create<ProjectStore>()(
         s.texture.width = newWidth;
         s.texture.height = newHeight;
         if (s.texture.animation) {
-          // Resize every frame using nearest-neighbor
-          for (const f of s.texture.animation.frames) {
+          // Resize every frame (diffuse + maps) using nearest-neighbor.
+          const oldW = t.width;
+          const oldH = t.height;
+          function nearestResize(src: Uint8ClampedArray): Uint8ClampedArray {
             const out = new Uint8ClampedArray(newWidth * newHeight * 4);
             for (let y = 0; y < newHeight; y++) {
-              const sy = Math.min(f.pixels.length / (t.width * 4) - 1, Math.floor((y * t.height) / newHeight));
+              const sy = Math.min(src.length / (oldW * 4) - 1, Math.floor((y * oldH) / newHeight));
               for (let x = 0; x < newWidth; x++) {
-                const sx = Math.min(t.width - 1, Math.floor((x * t.width) / newWidth));
-                const si = (sy * t.width + sx) * 4;
+                const sx = Math.min(oldW - 1, Math.floor((x * oldW) / newWidth));
+                const si = (sy * oldW + sx) * 4;
                 const di = (y * newWidth + x) * 4;
-                out[di] = f.pixels[si];
-                out[di + 1] = f.pixels[si + 1];
-                out[di + 2] = f.pixels[si + 2];
-                out[di + 3] = f.pixels[si + 3];
+                out[di] = src[si];
+                out[di + 1] = src[si + 1];
+                out[di + 2] = src[si + 2];
+                out[di + 3] = src[si + 3];
               }
             }
-            f.pixels = out;
+            return out;
+          }
+          for (const f of s.texture.animation.frames) {
+            f.pixels = nearestResize(f.pixels);
+            if (f.heightmap) f.heightmap = nearestResize(f.heightmap);
+            if (f.specular) f.specular = nearestResize(f.specular);
           }
         }
         s.texture.modified = true;
@@ -629,9 +862,10 @@ export const useProject = create<ProjectStore>()(
         const w = Math.max(1, Math.min(rect.w, s.texture.width - x));
         const h = Math.max(1, Math.min(rect.h, s.texture.height - y));
         s.texture.selection = { x, y, w, h };
-        // Capture a fresh backup of the pixels inside the selection so move/transform is non-destructive.
+        // Capture a fresh backup of the active map's pixels inside the
+        // selection so move/transform is non-destructive.
         s.texture.selectionBackup = copyRect(
-          s.texture.current,
+          readActiveMap(s.texture),
           s.texture.width,
           x,
           y,
@@ -658,7 +892,7 @@ export const useProject = create<ProjectStore>()(
         const w = s.texture.width;
         const h = s.texture.height;
         s.texture.selection = { x: 0, y: 0, w, h };
-        s.texture.selectionBackup = new Uint8ClampedArray(s.texture.current);
+        s.texture.selectionBackup = new Uint8ClampedArray(readActiveMap(s.texture));
       });
     },
 
@@ -675,8 +909,9 @@ export const useProject = create<ProjectStore>()(
       if (!t || !t.selection) return;
       const sel = t.selection;
       // Save selection pixels to clipboard, then clear the region.
-      const pixels = new Uint8ClampedArray(t.current);
-      const clip = copyRect(t.current, t.width, sel.x, sel.y, sel.w, sel.h);
+      const src = readActiveMap(t);
+      const pixels = new Uint8ClampedArray(src);
+      const clip = copyRect(src, t.width, sel.x, sel.y, sel.w, sel.h);
       const rect = clearRect(pixels, t.width, sel.x, sel.y, sel.w, sel.h);
       get().applyEdit(pixels, rect);
       // Mirror to the active frame too (applyEdit already handles this, but clip stays around)
@@ -691,7 +926,7 @@ export const useProject = create<ProjectStore>()(
     deleteSelectionRegion: () => {
       const t = get().texture;
       if (!t || !t.selection) return;
-      const pixels = new Uint8ClampedArray(t.current);
+      const pixels = new Uint8ClampedArray(readActiveMap(t));
       const rect = clearRect(pixels, t.width, t.selection.x, t.selection.y, t.selection.w, t.selection.h);
       get().applyEdit(pixels, rect);
       set((s) => {
@@ -709,7 +944,7 @@ export const useProject = create<ProjectStore>()(
       if (!clip) return;
       const dx = t.selection ? t.selection.x : 0;
       const dy = t.selection ? t.selection.y : 0;
-      const pixels = new Uint8ClampedArray(t.current);
+      const pixels = new Uint8ClampedArray(readActiveMap(t));
       const rect = pasteRect(pixels, t.width, t.height, clip.pixels, clip.width, clip.height, dx, dy);
       if (rect) get().applyEdit(pixels, rect);
     },
@@ -720,9 +955,21 @@ export const useProject = create<ProjectStore>()(
       const snap = t.savedSnapshot;
       const before = new Uint8ClampedArray(t.current);
       const after = new Uint8ClampedArray(snap.current);
+      const mapBefore = cloneActiveMap(t);
+      // Snapshot maps from the saved state if they're present so we can
+      // restore the right map when undoing/redoing this reset.
+      const savedMapSnap = snap.frames && snap.frames[t.currentFrameIndex];
+      const mapAfter = savedMapSnap
+        ? (useEditorUi.getState().activeMap === 'heightmap' && savedMapSnap.heightmap
+            ? new Uint8ClampedArray(savedMapSnap.heightmap)
+            : useEditorUi.getState().activeMap === 'specular' && savedMapSnap.specular
+              ? new Uint8ClampedArray(savedMapSnap.specular)
+              : null)
+        : null;
       const entry: HistoryEntry = {
         before,
         after,
+        ...entryMapFields(t, mapBefore, mapAfter),
         rect: { x: 0, y: 0, w: t.width, h: t.height },
         frameIndex: t.currentFrameIndex,
       };
@@ -761,6 +1008,14 @@ export const useProject = create<ProjectStore>()(
       const n = frames.length;
       const frameH = n > 1 ? Math.floor(h / n) : h;
       const transformed = frames.map((f) => transformPixels(f.pixels, w, frameH, op));
+      // Also transform any sibling maps (heightmap / specular) present on each
+      // frame so they rotate / flip together with the diffuse layer.
+      const transformedH = frames.map((f) =>
+        f.heightmap ? transformPixels(f.heightmap, w, frameH, op).pixels : null,
+      );
+      const transformedS = frames.map((f) =>
+        f.specular ? transformPixels(f.specular, w, frameH, op).pixels : null,
+      );
       let newW: number;
       let newH: number;
       if (op === 'rotate-cw' || op === 'rotate-ccw') {
@@ -776,10 +1031,27 @@ export const useProject = create<ProjectStore>()(
         strip.set(tf.pixels, off);
         off += tf.pixels.length;
       }
+      function composeStrip(
+        maps: (Uint8ClampedArray | null)[],
+      ): Uint8ClampedArray | null {
+        const present = maps.some((m) => m !== null);
+        if (!present) return null;
+        const out = new Uint8ClampedArray(newW * newH * 4);
+        let o = 0;
+        for (const m of maps) {
+          if (m) out.set(m, o);
+          o += frameH * newW * 4;
+        }
+        return out;
+      }
+      const newHeightmap = composeStrip(transformedH);
+      const newSpecular = composeStrip(transformedS);
       const before = new Uint8ClampedArray(t.current);
+      const mapBefore = cloneActiveMap(t);
       const entry: HistoryEntry = {
         before,
         after: new Uint8ClampedArray(strip),
+        ...entryMapFields(t, mapBefore, null),
         rect: { x: 0, y: 0, w: t.width, h: t.height },
         frameIndex: t.currentFrameIndex,
       };
@@ -794,6 +1066,8 @@ export const useProject = create<ProjectStore>()(
         if (s.texture.animation) {
           for (let i = 0; i < transformed.length; i++) {
             s.texture.animation.frames[i].pixels = new Uint8ClampedArray(transformed[i].pixels);
+            if (newHeightmap) s.texture.animation.frames[i].heightmap = new Uint8ClampedArray(transformedH[i] ?? newHeightmap.subarray(i * frameH * newW * 4, (i + 1) * frameH * newW * 4));
+            if (newSpecular) s.texture.animation.frames[i].specular = new Uint8ClampedArray(transformedS[i] ?? newSpecular.subarray(i * frameH * newW * 4, (i + 1) * frameH * newW * 4));
           }
           // active frame index unchanged (frames keep order); current points at the active slice
           const active = transformed[s.texture.currentFrameIndex] ?? transformed[0];
@@ -816,6 +1090,21 @@ export const useProject = create<ProjectStore>()(
         const frames = texture.animation
           ? texture.animation.frames.map((f) => f.pixels)
           : [texture.current];
+        // Build parallel map frames (heightmap / specular). Null entries are
+        // preserved so the save layer knows which frames are missing maps.
+        // Static textures carry their single map on baseFrames[0].
+        const staticH = !texture.animation ? (texture.baseFrames[0]?.heightmap ?? null) : null;
+        const staticS = !texture.animation ? (texture.baseFrames[0]?.specular ?? null) : null;
+        const heightmapFrames: (Uint8ClampedArray | null)[] | undefined = texture.animation
+          ? texture.animation.frames.map((f) => f.heightmap ?? null)
+          : staticH
+            ? [staticH]
+            : undefined;
+        const specularFrames: (Uint8ClampedArray | null)[] | undefined = texture.animation
+          ? texture.animation.frames.map((f) => f.specular ?? null)
+          : staticS
+            ? [staticS]
+            : undefined;
         await window.api.textures.saveFull(projectId, texture.id, {
           width: texture.width,
           height: texture.height,
@@ -838,6 +1127,8 @@ export const useProject = create<ProjectStore>()(
                   : {}),
               }
             : undefined,
+          heightmapFrames,
+          specularFrames,
         });
         set((s) => {
           s.save = { status: 'saved', lastSavedAt: Date.now() };
@@ -846,6 +1137,8 @@ export const useProject = create<ProjectStore>()(
               ? s.texture.animation.frames.map((f) => ({
                   pixels: new Uint8ClampedArray(f.pixels),
                   tickDuration: f.tickDuration,
+                  ...(f.heightmap ? { heightmap: new Uint8ClampedArray(f.heightmap) } : {}),
+                  ...(f.specular ? { specular: new Uint8ClampedArray(f.specular) } : {}),
                 }))
               : null;
             s.texture.savedSnapshot = {

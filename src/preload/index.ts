@@ -16,6 +16,28 @@ interface LoadedTexture {
   frameCount: number;
   frameHeight: number;
   animation?: { interpolate: boolean; defaultFrameTicks: number; frames: { pixels: Uint8ClampedArray; tickDuration: number }[] };
+  /** Optional heightmap frame buffers (parallel to diffuse frames). null entries mean "no heightmap for that frame". */
+  heightmapFrames?: (Uint8ClampedArray | null)[] | null;
+  /** Optional specular frame buffers (parallel to diffuse frames). null entries mean "no specular for that frame". */
+  specularFrames?: (Uint8ClampedArray | null)[] | null;
+  /** MC-style path of the heightmap sibling, if known. */
+  heightmapPath?: string;
+  /** MC-style path of the specular sibling, if known. */
+  specularPath?: string;
+}
+
+/** Input shape for textures:saveFull (diffuse + optional map frames). */
+interface TextureSaveInput {
+  width: number;
+  height: number;
+  frameCount: number;
+  frames: Array<Uint8Array | Uint8ClampedArray>;
+  source: 'vanilla' | 'user' | 'imported';
+  path: string;
+  name: string;
+  animation?: { interpolate: boolean; defaultFrameTicks: number; frameTime: number[] };
+  heightmapFrames?: (Uint8Array | Uint8ClampedArray | null)[] | null;
+  specularFrames?: (Uint8Array | Uint8ClampedArray | null)[] | null;
 }
 
 interface VanillaIndex {
@@ -85,6 +107,19 @@ const api = {
       ipcRenderer.invoke(IPC.textures.load, projectId, textureId),
     save: (projectId: string, textureId: string, pngBytes: Uint8Array): Promise<{ ok: true }> =>
       ipcRenderer.invoke(IPC.textures.save, projectId, textureId, pngBytes),
+    importMap: (
+      projectId: string,
+      textureId: string,
+      kind: 'heightmap' | 'specular',
+      pngBytes: Uint8Array,
+    ): Promise<LoadedTexture> =>
+      ipcRenderer.invoke(IPC.textures.importMap, projectId, textureId, kind, pngBytes),
+    createBlankMap: (
+      projectId: string,
+      textureId: string,
+      kind: 'heightmap' | 'specular',
+    ): Promise<LoadedTexture | null> =>
+      ipcRenderer.invoke(IPC.textures.createBlankMap, projectId, textureId, kind),
     savePixels: (
       projectId: string,
       textureId: string,
@@ -96,16 +131,7 @@ const api = {
     saveFull: (
       projectId: string,
       textureId: string,
-      input: {
-        width: number;
-        height: number;
-        frameCount: number;
-        frames: Array<Uint8Array | Uint8ClampedArray>;
-        source: 'vanilla' | 'user' | 'imported';
-        path: string;
-        name: string;
-        animation?: { interpolate: boolean; defaultFrameTicks: number; frameTime: number[] };
-      },
+      input: TextureSaveInput,
     ): Promise<{ ok: true }> =>
       ipcRenderer.invoke(IPC.textures.saveFull, projectId, textureId, input),
     readVanillaIndex: (): Promise<VanillaIndex | null> => ipcRenderer.invoke(IPC.textures.readVanillaIndex),

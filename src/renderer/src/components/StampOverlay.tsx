@@ -17,6 +17,7 @@ export interface StampState {
 
 interface Props {
   stamp: StampState;
+  /** Screen px per texture px (the current zoom). */
   zoom: number;
   onChange: (next: Partial<StampState>) => void;
   onCommit: () => void;
@@ -24,7 +25,7 @@ interface Props {
 }
 
 interface DragState {
-  mode: 'move' | 'resize' | 'bar';
+  mode: 'move' | 'resize';
   startX: number;
   startY: number;
   startStampX: number;
@@ -33,16 +34,46 @@ interface DragState {
 }
 
 export function StampOverlay({ stamp, zoom, onChange, onCommit, onCancel }: Props): JSX.Element {
-  const overlayRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const dragState = useRef<DragState | null>(null);
   const [dragging, setDragging] = useState(false);
+  // Live anchor of the canvas (screen space) so the overlay tracks pan/zoom
+  // and sits exactly over the texture pixels.
+  const [anchor, setAnchor] = useState<{ left: number; top: number }>({ left: 0, top: 0 });
+  // Fixed anchor for the control bar (bottom-left of the canvas area).
+  const [barAnchor, setBarAnchor] = useState<{ left: number; bottom: number }>({ left: 0, bottom: 0 });
 
+  useEffect(() => {
+    const cv = document.querySelector('.canvas-area canvas.pixels') as HTMLCanvasElement | null;
+    const area = document.querySelector('.canvas-area') as HTMLElement | null;
+    const refresh = (): void => {
+      if (cv) {
+        const r = cv.getBoundingClientRect();
+        setAnchor({ left: r.left, top: r.top });
+      }
+      if (area) {
+        const a = area.getBoundingClientRect();
+        setBarAnchor({ left: a.left, bottom: window.innerHeight - a.bottom });
+      }
+    };
+    refresh();
+    const vp = cv?.closest('.viewport') ?? null;
+    const ro = cv ? new ResizeObserver(refresh) : null;
+    if (ro && cv) ro.observe(cv);
+    if (vp) vp.addEventListener('scroll', refresh, { passive: true });
+    window.addEventListener('resize', refresh);
+    return () => {
+      if (ro) ro.disconnect();
+      if (vp) vp.removeEventListener('scroll', refresh);
+      window.removeEventListener('resize', refresh);
+    };
+  }, []);
+
+  const scale = zoom;
   const displayW = stamp.width * stamp.scale;
   const displayH = stamp.height * stamp.scale;
-  const W = displayW * zoom;
-  const H = displayH * zoom;
-  const rotateCss = stamp.rotation === 0 ? '' : `rotate(${stamp.rotation}deg)`;
+  const W = Math.round(displayW * scale);
+  const H = Math.round(displayH * scale);
 
   // Render the stamp onto the canvas
   useEffect(() => {
@@ -55,7 +86,6 @@ export function StampOverlay({ stamp, zoom, onChange, onCommit, onCancel }: Prop
     ctx.clearRect(0, 0, W, H);
     ctx.imageSmoothingEnabled = false;
 
-    // Source pixels, rotated as needed
     const swap = stamp.rotation === 90 || stamp.rotation === 270;
     const srcW = swap ? stamp.height : stamp.width;
     const srcH = swap ? stamp.width : stamp.height;
@@ -105,8 +135,8 @@ export function StampOverlay({ stamp, zoom, onChange, onCommit, onCancel }: Prop
     if (!ds) return;
     const dxScreen = e.clientX - ds.startX;
     const dyScreen = e.clientY - ds.startY;
-    const dx = dxScreen / zoom;
-    const dy = dyScreen / zoom;
+    const dx = dxScreen / scale;
+    const dy = dyScreen / scale;
     if (ds.mode === 'move') {
       onChange({ x: Math.round(ds.startStampX + dx), y: Math.round(ds.startStampY + dy) });
     } else if (ds.mode === 'resize') {
@@ -127,7 +157,7 @@ export function StampOverlay({ stamp, zoom, onChange, onCommit, onCancel }: Prop
     }
   }
 
-  // Keyboard nudges
+  // Keyboard nudges + rotate
   useEffect(() => {
     function onKey(e: KeyboardEvent): void {
       const target = e.target as HTMLElement | null;
@@ -154,30 +184,38 @@ export function StampOverlay({ stamp, zoom, onChange, onCommit, onCancel }: Prop
   }, [stamp.x, stamp.y, stamp.rotation, onChange]);
 
   return (
-    <div
-      ref={overlayRef}
-      className={'stamp-overlay' + (dragging ? ' dragging' : '')}
-      style={{
-        left: stamp.x * zoom,
-        top: stamp.y * zoom,
-        transform: rotateCss,
-      }}
-      onPointerDown={startDrag('move')}
-      onPointerMove={handlePointerMove}
-      onPointerUp={handlePointerUp}
-    >
-      <canvas ref={canvasRef} style={{ width: W, height: H }} />
+    <>
       <div
-        className="stamp-handle br"
-        onPointerDown={startDrag('resize')}
+        className={'stamp-overlay' + (dragging ? ' dragging' : '')}
+        style={{
+          position: 'fixed',
+          left: anchor.left + stamp.x * scale,
+          top: anchor.top + stamp.y * scale,
+          width: W,
+          height: H,
+          zIndex: 9999,
+        }}
+        onPointerDown={startDrag('move')}
         onPointerMove={handlePointerMove}
         onPointerUp={handlePointerUp}
-      />
+      >
+        <canvas ref={canvasRef} style={{ width: W, height: H }} />
+        <div
+          className="stamp-handle br"
+          onPointerDown={startDrag('resize')}
+          onPointerMove={handlePointerMove}
+          onPointerUp={handlePointerUp}
+        />
+      </div>
+
       <div
         className="stamp-control-bar"
-        onPointerDown={startDrag('bar')}
-        onPointerMove={handlePointerMove}
-        onPointerUp={handlePointerUp}
+        style={{
+          position: 'fixed',
+          left: barAnchor.left + 12,
+          bottom: barAnchor.bottom + 12,
+          zIndex: 9999,
+        }}
       >
         <span style={{ color: 'var(--fg-3)' }}>Size</span>
         <input
@@ -202,6 +240,6 @@ export function StampOverlay({ stamp, zoom, onChange, onCommit, onCancel }: Prop
           Apply
         </button>
       </div>
-    </div>
+    </>
   );
 }

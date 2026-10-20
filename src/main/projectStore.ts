@@ -122,8 +122,9 @@ export async function listProjectTextures(projectId: string): Promise<string[]> 
   const dir = join(projectDir(projectId), 'textures');
   if (!existsSync(dir)) return [];
   const files = await fs.readdir(dir);
+  // Skip sibling map files (heightmap / specular) — only the diffuse PNG is a texture.
   return files
-    .filter((f) => f.endsWith('.png'))
+    .filter((f) => f.endsWith('.png') && !f.endsWith('_heightmap.png') && !f.endsWith('_specular.png'))
     .map((f) => f.replace(/\.png$/, ''));
 }
 
@@ -209,6 +210,26 @@ export async function loadProjectTexture(
   const name = meta?.name ?? basename(textureId);
   const source = meta?.source ?? 'user';
 
+  // Load sibling map PNGs (heightmap / specular) if present. They live in
+  // <textureId>_heightmap.png / <textureId>_specular.png next to the diffuse
+  // PNG and share the same per-frame strip layout (frameHeight x frameCount).
+  async function readMapStrip(suffix: 'heightmap' | 'specular'): Promise<(Uint8ClampedArray | null)[] | null> {
+    const mapPath = join(dir, `${textureId}_${suffix}.png`);
+    if (!existsSync(mapPath)) return null;
+    try {
+      const mapPng = PNG.sync.read(await fs.readFile(mapPath));
+      if (mapPng.width !== width || mapPng.height !== png.height) return null;
+      const mapFrames = stripToFrames(mapPng, frameHeight, frameCount);
+      // Preserve the per-frame presence pattern: a frame is "absent" only
+      // when its data is missing — here all frames are present.
+      return mapFrames.map((px) => new Uint8ClampedArray(px));
+    } catch {
+      return null;
+    }
+  }
+  const heightmapFrames = await readMapStrip('heightmap');
+  const specularFrames = await readMapStrip('specular');
+
   return {
     textureId,
     width,
@@ -222,6 +243,10 @@ export async function loadProjectTexture(
     frameCount,
     frameHeight,
     animation,
+    ...(heightmapFrames ? { heightmapFrames } : {}),
+    ...(specularFrames ? { specularFrames } : {}),
+    ...(meta?.heightmapPath ? { heightmapPath: meta.heightmapPath } : {}),
+    ...(meta?.specularPath ? { specularPath: meta.specularPath } : {}),
   };
 }
 
@@ -306,6 +331,90 @@ export async function readVanillaPng(vanillaId: string): Promise<Uint8Array | nu
   return readFileSync(pngPath);
 }
 
+/**
+ * Replace or set a sibling texture map (heightmap / specular) for an existing
+ * project texture. Writes `<textureId>_<kind>.png` next to the diffuse PNG
+ * and returns the reloaded LoadedTexture (now including the new map frames).
+ */
+export async function importTextureMap(
+  projectId: string,
+  textureId: string,
+  kind: 'heightmap' | 'specular',
+  pngBytes: Buffer,
+): Promise<LoadedTexture> {
+  const dir = join(projectDir(projectId), 'textures');
+  await fs.mkdir(dir, { recursive: true });
+  const mapPath = join(dir, `${textureId}_${kind}.png`);
+  await fs.writeFile(mapPath, pngBytes);
+  // Update meta.json to record the sibling path if missing.
+  const metaPath = join(dir, `${textureId}.meta.json`);
+  if (existsSync(metaPath)) {
+    try {
+      const meta = JSON.parse(await fs.readFile(metaPath, 'utf8')) as TextureMetaInfo;
+      if (kind === 'heightmap' && !meta.heightmapPath) meta.heightmapPath = meta.path;
+      if (kind === 'specular' && !meta.specularPath) meta.specularPath = meta.path;
+      await fs.writeFile(metaPath, JSON.stringify(meta, null, 2), 'utf8');
+    } catch {
+      /* ignore */
+    }
+  }
+  return loadProjectTexture(projectId, textureId);
+}
+
+/**
+ * Auto-create a sibling map PNG when the user enables a missing heightmap
+ * or specular on the current texture. The initial buffer is seeded from the
+ * diffuse base (so the user has something to paint over); for static textures
+ * a single-frame PNG is written, for animated textures the per-frame base
+ * pixels are stacked into a strip PNG of the correct dimensions.
+ *
+ * Returns the reloaded LoadedTexture (which now includes the new map frames
+ * and path), or null if the texture has no base pixels yet.
+ */
+export async function createBlankMap(
+  projectId: string,
+  textureId: string,
+  kind: 'heightmap' | 'specular',
+): Promise<LoadedTexture | null> {
+  const dir = join(projectDir(projectId), 'textures');
+  const pngPath = join(dir, `${textureId}.png`);
+  if (!existsSync(pngPath)) return null;
+  // Start the new map at a neutral value so the user can sculpt down to
+  // surface detail. Heightmap: maxed white (top of POM range). Specular:
+  // zero (matte / non-metallic). The user paints downward with the brush
+  // or with the slider.
+  // Auto-create a usable default that makes the brush strokes immediately
+  // visible. Both maps start at mid-gray (128) so the slider does work in
+  // both directions from the start: lower it to recess/dull, raise to
+  // protrude/shine.
+  const seedValue = 128;
+  const src = readFileSync(pngPath);
+  // Decode the source diffuse strip, replace every pixel with the seed
+  // grayscale, and re-emit as the sibling map (same dimensions).
+  const inPng = PNG.sync.read(src);
+  const seed = new PNG({ width: inPng.width, height: inPng.height });
+  for (let i = 0; i < inPng.width * inPng.height; i++) {
+    seed.data[i * 4] = seedValue;
+    seed.data[i * 4 + 1] = seedValue;
+    seed.data[i * 4 + 2] = seedValue;
+    seed.data[i * 4 + 3] = 255;
+  }
+  const mapPath = join(dir, `${textureId}_${kind}.png`);
+  await fs.writeFile(mapPath, PNG.sync.write(seed));
+  const metaPath = join(dir, `${textureId}.meta.json`);
+  if (existsSync(metaPath)) {
+    try {
+      const meta = JSON.parse(await fs.readFile(metaPath, 'utf8')) as TextureMetaInfo;
+      if (kind === 'heightmap' && !meta.heightmapPath) meta.heightmapPath = meta.path;
+      if (kind === 'specular' && !meta.specularPath) meta.specularPath = meta.path;
+      await fs.writeFile(metaPath, JSON.stringify(meta, null, 2), 'utf8');
+    } catch {
+      /* ignore */
+    }
+  }
+  return loadProjectTexture(projectId, textureId);
+}
+
 /** Copy a bundled vanilla texture into the project as a new texture (source: 'vanilla'). */
 export async function addVanillaTexture(projectId: string, vanillaId: string): Promise<AddTextureResult> {
   const r = resolveVanillaVersion();
@@ -342,6 +451,48 @@ export async function addVanillaTexture(projectId: string, vanillaId: string): P
 
   const frames = stripToFrames(png, frameHeight, frameCount);
 
+  // Look for sibling map files next to the diffuse (vanilla tree + zip imports).
+  // Supports both our editable grayscale convention (<id>_heightmap.png /
+  // <id>_specular.png) and the LabPBR shader convention (<id>_n.png /
+  // <id>_s.png, preferred when both exist). LabPBR stores height in the
+  // normal map's alpha channel and smoothness in the specular map's red
+  // channel; both are extracted back to grayscale frames for editing.
+  function loadMapStrip(suffix: 'heightmap' | 'specular'): Uint8ClampedArray[] | null {
+    // Prefer the LabPBR standard (`_n` / `_s`) when present; fall back to our
+    // editable grayscale convention (`_heightmap` / `_specular`).
+    const labSuffix = suffix === 'heightmap' ? '_n' : '_s';
+    const labPath = join(r!.versionDir, 'textures', `${vanillaId}${labSuffix}.png`);
+    if (existsSync(labPath)) {
+      try {
+        const labPng = PNG.sync.read(readFileSync(labPath));
+        if (labPng.width !== width || labPng.height !== height) return null;
+        const gray = new PNG({ width: labPng.width, height: labPng.height });
+        const useAlpha = suffix === 'heightmap';
+        for (let i = 0; i < labPng.width * labPng.height; i++) {
+          const v = useAlpha ? labPng.data[i * 4 + 3] : labPng.data[i * 4];
+          gray.data[i * 4] = v;
+          gray.data[i * 4 + 1] = v;
+          gray.data[i * 4 + 2] = v;
+          gray.data[i * 4 + 3] = 255;
+        }
+        return stripToFrames(gray, frameHeight, frameCount);
+      } catch {
+        return null;
+      }
+    }
+    const legacyPath = join(r!.versionDir, 'textures', `${vanillaId}_${suffix}.png`);
+    if (!existsSync(legacyPath)) return null;
+    try {
+      const mapPng = PNG.sync.read(readFileSync(legacyPath));
+      if (mapPng.width !== width || mapPng.height !== height) return null;
+      return stripToFrames(mapPng, frameHeight, frameCount);
+    } catch {
+      return null;
+    }
+  }
+  const heightmapFrames = loadMapStrip('heightmap');
+  const specularFrames = loadMapStrip('specular');
+
   let id = idFromPath(vanillaId);
   const existing = await listProjectTextures(projectId);
   if (existing.includes(id)) {
@@ -357,6 +508,8 @@ export async function addVanillaTexture(projectId: string, vanillaId: string): P
     path: vanillaId,
     name,
     animation,
+    heightmapFrames: heightmapFrames ?? null,
+    specularFrames: specularFrames ?? null,
   });
   return { id, name, path: vanillaId };
 }
@@ -472,6 +625,10 @@ interface BundleInput {
   path: string;
   name: string;
   animation?: McAnimationMeta;
+  /** Optional heightmap strip frames (parallel to diffuse). */
+  heightmapFrames?: Array<Uint8Array | Uint8ClampedArray>;
+  /** Optional specular strip frames (parallel to diffuse). */
+  specularFrames?: Array<Uint8Array | Uint8ClampedArray>;
 }
 
 export async function writeTextureBundle(
@@ -497,6 +654,25 @@ export async function writeTextureBundle(
     JSON.stringify(meta, null, 2),
     'utf8',
   );
+  // Write sibling map PNGs when present.
+  if (bundle.heightmapFrames) {
+    const mapStrip = buildStripPng(bundle.width, bundle.height, bundle.frameCount, bundle.heightmapFrames as Array<Uint8Array | Uint8ClampedArray>);
+    await fs.writeFile(join(dir, `${textureId}_heightmap.png`), mapStrip);
+    meta.heightmapPath = bundle.path;
+  }
+  if (bundle.specularFrames) {
+    const mapStrip = buildStripPng(bundle.width, bundle.height, bundle.frameCount, bundle.specularFrames as Array<Uint8Array | Uint8ClampedArray>);
+    await fs.writeFile(join(dir, `${textureId}_specular.png`), mapStrip);
+    meta.specularPath = bundle.path;
+  }
+  // Re-write meta.json with heightmapPath/specularPath if any maps were added.
+  if (bundle.heightmapFrames || bundle.specularFrames) {
+    await fs.writeFile(
+      join(dir, `${textureId}.meta.json`),
+      JSON.stringify(meta, null, 2),
+      'utf8',
+    );
+  }
   return { ok: true };
 }
 
@@ -513,9 +689,26 @@ export async function saveProjectTextureFull(
     path: string;
     name: string;
     animation?: McAnimationMeta;
+    heightmapFrames?: (Uint8Array | Uint8ClampedArray | null)[] | null;
+    specularFrames?: (Uint8Array | Uint8ClampedArray | null)[] | null;
   },
 ): Promise<{ ok: true }> {
   const strip = buildStripPng(input.width, input.height, input.frameCount, input.frames);
+  // Filter out null map frames before composing the map strip PNG (a null entry
+  // means "no map for this frame" — we still build the strip from whatever is
+  // present, but the user-facing semantics is "missing frame" so we keep the
+  // strip aligned to the diffuse frame count, filling any null with the first
+  // available frame's data, or transparent black if no frames are present).
+  function normalizeMap(mapFrames: (Uint8Array | Uint8ClampedArray | null)[] | null | undefined):
+    Array<Uint8Array | Uint8ClampedArray> | undefined {
+    if (!mapFrames) return undefined;
+    const filled = mapFrames.filter((f): f is Uint8Array | Uint8ClampedArray => !!f);
+    if (filled.length === 0) return undefined;
+    // Pad missing frames with the first available frame's data so the strip is
+    // valid PNG of the right dimensions.
+    const filler = filled[0];
+    return mapFrames.map((f) => (f ?? filler));
+  }
   return writeTextureBundle(projectId, textureId, {
     width: input.width,
     height: input.height,
@@ -525,6 +718,8 @@ export async function saveProjectTextureFull(
     path: input.path,
     name: input.name,
     animation: input.animation,
+    heightmapFrames: normalizeMap(input.heightmapFrames),
+    specularFrames: normalizeMap(input.specularFrames),
   });
 }
 
@@ -998,6 +1193,60 @@ export async function exportZipTo(
 
       archive.append(pngBuffer, { name: `assets/minecraft/textures/${pngName}` });
 
+      // Heightmap / specular siblings: convert the on-disk grayscale strips
+      // (<id>_heightmap.png / <id>_specular.png) to LabPBR `_n` / `_s` files,
+      // which is what shader packs (Iris/OptiFine, incl. AstraLex) actually
+      // read. Raw `_heightmap.png` / `_specular.png` names are ignored by
+      // shaders, so emitting them would be dead weight.
+      //   _n.png: flat normal RGB(128,128,255) + height in alpha
+      //           (luminance of the heightmap, clamped to min 1 per spec —
+      //           a height of 0 breaks POM in some packs).
+      //   _s.png: R = perceptual smoothness (luminance), G = F0 scaled into
+      //           the 0-229 dielectric range, B = 0 (neutral porosity),
+      //           A = 255 (emission disabled per spec).
+      const heightmapPath = join(projectDir(projectId), 'textures', `${t.id}_heightmap.png`);
+      const specularPath = join(projectDir(projectId), 'textures', `${t.id}_specular.png`);
+      if (existsSync(heightmapPath)) {
+        try {
+          const hmap = PNG.sync.read(readFileSync(heightmapPath));
+          const nPng = new PNG({ width: hmap.width, height: hmap.height });
+          for (let i = 0; i < hmap.width * hmap.height; i++) {
+            const lum = Math.round(
+              0.299 * hmap.data[i * 4] + 0.587 * hmap.data[i * 4 + 1] + 0.114 * hmap.data[i * 4 + 2],
+            );
+            nPng.data[i * 4] = 128;
+            nPng.data[i * 4 + 1] = 128;
+            nPng.data[i * 4 + 2] = 255;
+            nPng.data[i * 4 + 3] = Math.max(1, Math.min(255, lum));
+          }
+          archive.append(Buffer.from(PNG.sync.write(nPng)), {
+            name: `assets/minecraft/textures/${mcPath}_n.png`,
+          });
+        } catch {
+          /* skip unreadable heightmap */
+        }
+      }
+      if (existsSync(specularPath)) {
+        try {
+          const smap = PNG.sync.read(readFileSync(specularPath));
+          const sPng = new PNG({ width: smap.width, height: smap.height });
+          for (let i = 0; i < smap.width * smap.height; i++) {
+            const lum = Math.round(
+              0.299 * smap.data[i * 4] + 0.587 * smap.data[i * 4 + 1] + 0.114 * smap.data[i * 4 + 2],
+            );
+            sPng.data[i * 4] = lum;
+            sPng.data[i * 4 + 1] = Math.round((lum * 229) / 255);
+            sPng.data[i * 4 + 2] = 0;
+            sPng.data[i * 4 + 3] = 255;
+          }
+          archive.append(Buffer.from(PNG.sync.write(sPng)), {
+            name: `assets/minecraft/textures/${mcPath}_s.png`,
+          });
+        } catch {
+          /* skip unreadable specular */
+        }
+      }
+
       // Preserve animation: prefer the source pack's original .png.mcmeta verbatim
       // (the editor re-encodes the strip and may not persist timing in meta.json),
       // falling back to generated mcmeta from the project's stored animation data.
@@ -1070,6 +1319,10 @@ interface ParsedTexture {
   frameHeight: number;
   frameCount: number;
   animation?: McAnimationMeta;
+  /** Optional heightmap strip PNG (same dimensions as pngBuffer). */
+  heightmapPngBuffer?: Buffer;
+  /** Optional specular strip PNG (same dimensions as pngBuffer). */
+  specularPngBuffer?: Buffer;
 }
 
 interface YauzlEntry {
@@ -1396,12 +1649,55 @@ export async function readImportZip(
     const hasAnimation = !!animBlock || frameCount > 1;
     const name = basename(mcPath);
 
+    // Look for sibling map PNGs in the zip. Supports the LabPBR shader
+    // convention (<mcPath>_n.png / <mcPath>_s.png, preferred) and our
+    // editable grayscale convention (<mcPath>_heightmap.png /
+    // <mcPath>_specular.png). LabPBR files are converted to grayscale
+    // strips on the way in (height from normal alpha, smoothness from
+    // specular red) so editing stays in one representation.
+    function loadMapStrip(suffix: 'heightmap' | 'specular'): Buffer | null {
+      const labSuffix = suffix === 'heightmap' ? '_n' : '_s';
+      const labBuf = entries.get(`${prefix}${mcPath}${labSuffix}.png`);
+      if (labBuf) {
+        try {
+          const labPng = PNG.sync.read(labBuf);
+          if (labPng.width !== width || labPng.height !== height) return null;
+          const gray = new PNG({ width: labPng.width, height: labPng.height });
+          const useAlpha = suffix === 'heightmap';
+          for (let i = 0; i < labPng.width * labPng.height; i++) {
+            const v = useAlpha ? labPng.data[i * 4 + 3] : labPng.data[i * 4];
+            gray.data[i * 4] = v;
+            gray.data[i * 4 + 1] = v;
+            gray.data[i * 4 + 2] = v;
+            gray.data[i * 4 + 3] = 255;
+          }
+          return Buffer.from(PNG.sync.write(gray));
+        } catch {
+          return null;
+        }
+      }
+      const mapRel = `${prefix}${mcPath}_${suffix}.png`;
+      const mapBuf = entries.get(mapRel);
+      if (!mapBuf) return null;
+      try {
+        const mapPng = PNG.sync.read(mapBuf);
+        if (mapPng.width !== width || mapPng.height !== height) return null;
+        return mapBuf;
+      } catch {
+        return null;
+      }
+    }
+    const heightmapBuf = loadMapStrip('heightmap');
+    const specularBuf = loadMapStrip('specular');
+
     textures.set(mcPath, {
       pngBuffer: buf,
       width,
       frameHeight,
       frameCount,
       animation,
+      ...(heightmapBuf ? { heightmapPngBuffer: heightmapBuf } : {}),
+      ...(specularBuf ? { specularPngBuffer: specularBuf } : {}),
     });
     previews.push({
       path: mcPath,
@@ -1493,6 +1789,14 @@ export async function applyImport(
       path: targetPath,
       name: basename(targetPath),
       animation,
+      // Pass through the map strip PNGs from the zip. writeTextureBundle
+      // composes them into the per-frame buffers via buildStripPng.
+      ...(parsed.heightmapPngBuffer
+        ? { heightmapFrames: stripToFrames(PNG.sync.read(parsed.heightmapPngBuffer), frameHeight, frameCount) }
+        : {}),
+      ...(parsed.specularPngBuffer
+        ? { specularFrames: stripToFrames(PNG.sync.read(parsed.specularPngBuffer), frameHeight, frameCount) }
+        : {}),
     });
     imported++;
     ids.push(id);

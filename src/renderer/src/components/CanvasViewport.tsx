@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, useCallback, useImperativeHandle, forwardRef } from 'react';
-import { useProject } from '../store/project';
+import { useProject, getActivePixels } from '../store/project';
 import { useEditorUi, setZoom } from '../store/editor';
 import './CanvasViewport.css';
 
@@ -43,6 +43,7 @@ export const CanvasViewport = forwardRef<CanvasViewportHandle, Props>(function C
   const zoom = useEditorUi((s) => s.zoom);
   const showGrid = useEditorUi((s) => s.showGrid);
   const activeTool = useEditorUi((s) => s.activeTool);
+  const activeMap = useEditorUi((s) => s.activeMap);
 
   const containerRef = useRef<HTMLDivElement>(null);
   const pixelsRef = useRef<HTMLCanvasElement>(null);
@@ -97,11 +98,15 @@ export const CanvasViewport = forwardRef<CanvasViewportHandle, Props>(function C
     const ctx = px.getContext('2d');
     if (!ctx) return;
     ctx.imageSmoothingEnabled = false;
+    // Pick the buffer for the active map (static maps live on baseFrames[0]).
+    // Falls back to diffuse when the map is missing on the active frame.
+    const srcBuffer = getActivePixels();
+    if (!srcBuffer) return;
     // Build the source image first so we never clear the canvas without a
     // successful redraw (a throw after clearRect would flash it black).
     const expected = w * h * 4;
-    if (texture.current.length !== expected) return;
-    const img = new ImageData(new Uint8ClampedArray(texture.current), w, h);
+    if (srcBuffer.length !== expected) return;
+    const img = new ImageData(new Uint8ClampedArray(srcBuffer), w, h);
     // We need to scale manually since canvas has w*scale dimensions
     const tmp = document.createElement('canvas');
     tmp.width = w;
@@ -147,7 +152,7 @@ export const CanvasViewport = forwardRef<CanvasViewportHandle, Props>(function C
         overlay?.(octx, scale);
       }
     }
-  }, [texture, scale, showGrid, overlay]);
+  }, [texture, scale, showGrid, overlay, activeMap]);
 
   useImperativeHandle(ref, () => ({
     pickPixel: (e) => {

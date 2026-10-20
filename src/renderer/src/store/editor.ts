@@ -30,6 +30,9 @@ export type MirrorMode = 'none' | 'horizontal' | 'vertical' | 'quad';
 
 export interface EditorUiState {
   activeTool: ToolId;
+  /** Which sibling texture map the canvas viewport paints / the active paint
+   * pipeline operates on. 'diffuse' = the standard colour/albedo layer. */
+  activeMap: 'diffuse' | 'heightmap' | 'specular';
   brushSize: number;
   showGrid: boolean;
   zoom: number;
@@ -66,6 +69,11 @@ export interface EditorUiState {
   shapeStroke: number; // outline thickness (1..32)
   shapeRotation: number; // 0..359 degrees
 
+  // Heightmap brush value (0..255 grayscale) used when activeMap is heightmap.
+  heightValue: number;
+  // Specular brush intensity (0..255 grayscale) used when activeMap is specular.
+  specularValue: number;
+
   // Recent colors palette (last 10 selected), always visible in the sidebar
   recentColors: string[];
 
@@ -83,6 +91,7 @@ export interface EditorUiState {
 export const useEditorUi = create<EditorUiState>()(
   immer((set) => ({
     activeTool: 'pencil',
+    activeMap: 'diffuse',
     brushSize: 1,
     showGrid: false,
     zoom: 8,
@@ -108,6 +117,8 @@ export const useEditorUi = create<EditorUiState>()(
     shapeFill: true,
     shapeStroke: 2,
     shapeRotation: 0,
+    heightValue: 128,
+    specularValue: 128,
     recentColors: [],
     recolor: {
       hue: 0,
@@ -137,12 +148,12 @@ export const setShowGrid = (v: boolean) =>
 
 export const setZoom = (z: number) =>
   useEditorUi.setState((s) => {
-    s.zoom = Math.max(1, Math.min(64, z));
+    s.zoom = Math.max(1, Math.min(256, z));
   });
 
 export const zoomTo = (z: number) =>
   useEditorUi.setState((s) => {
-    s.zoom = Math.max(1, Math.min(64, Math.round(z)));
+    s.zoom = Math.max(1, Math.min(256, Math.round(z)));
   });
 
 export const setPrimaryColor = (hex: string) =>
@@ -180,6 +191,9 @@ export const setGradientThickness = (n: number) =>
     if (v % 2 === 0) v += 1; // snap up to nearest odd
     s.gradientThickness = v;
   });
+
+export const setActiveMap = (m: 'diffuse' | 'heightmap' | 'specular') =>
+  useEditorUi.setState({ activeMap: m });
 
 export const setMirror = (m: MirrorMode) =>
   useEditorUi.setState((s) => {
@@ -246,6 +260,16 @@ export const setReplaceTo = (hex: string) =>
 export const setReplaceTolerance = (n: number) =>
   useEditorUi.setState((s) => {
     s.replaceTolerance = Math.max(0, Math.min(255, Math.round(n)));
+  });
+
+export const setHeightValue = (n: number) =>
+  useEditorUi.setState((s) => {
+    s.heightValue = Math.max(0, Math.min(255, Math.round(n)));
+  });
+
+export const setSpecularValue = (n: number) =>
+  useEditorUi.setState((s) => {
+    s.specularValue = Math.max(0, Math.min(255, Math.round(n)));
   });
 
 export const setShapeType = (t: ShapeType) =>

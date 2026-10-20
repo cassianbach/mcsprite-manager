@@ -1,3 +1,5 @@
+import { rgbToHsl, hslToRgb } from './color';
+
 /** Wrap an ImageData's pixel buffer into a fresh Uint8ClampedArray (decoupled from ImageData). */
 export function clonePixels(pixels: Uint8ClampedArray): Uint8ClampedArray {
   return new Uint8ClampedArray(pixels);
@@ -667,8 +669,11 @@ export function mirrorY(y: number, h: number): number {
 /**
  * Fill a region with a linear gradient. The gradient axis is the line from
  * (x0,y0) to (x1,y1); each pixel's distance along that axis (clamped to 0..1)
- * interpolates `from` → `to`. If `rect` is given, only that region is written
- * (but the axis is still the global one). Mutates `pixels`, returns dirty rect.
+ * interpolates `from` → `to` in HSL space so hue is preserved across
+ * the gradient (avoids the muddy grey mid-tone that straight-RGB lerp gives
+ * for complementary pairs like blue → green). If `rect` is given, only that
+ * region is written (but the axis is still the global one). Mutates `pixels`,
+ * returns dirty rect.
  */
 export function gradientFill(
   pixels: Uint8ClampedArray,
@@ -689,15 +694,24 @@ export function gradientFill(
   const ry = rect ? Math.max(0, rect.y) : 0;
   const rx1 = rect ? Math.min(w, rect.x + rect.w) : w;
   const ry1 = rect ? Math.min(h, rect.y + rect.h) : h;
-  const lerp = (a: number, b: number, t: number): number => Math.round(a + (b - a) * t);
+  // Pre-compute the HSL endpoints so we don't re-parse per pixel.
+  const fa = rgbToHsl(from[0], from[1], from[2]);
+  const fb = rgbToHsl(to[0], to[1], to[2]);
+  const dHF = ((fb.h - fa.h + 540) % 360) - 180; // shortest arc
+  const aRange = to[3] - from[3];
   for (let py = ry; py < ry1; py++) {
     for (let px = rx; px < rx1; px++) {
       const t = Math.max(0, Math.min(1, ((px - x0) * dx + (py - y0) * dy) / len2));
       const i = (py * w + px) * 4;
-      pixels[i] = lerp(from[0], to[0], t);
-      pixels[i + 1] = lerp(from[1], to[1], t);
-      pixels[i + 2] = lerp(from[2], to[2], t);
-      pixels[i + 3] = lerp(from[3], to[3], t);
+      const h = (fa.h + dHF * t + 360) % 360;
+      const s = fa.s + (fb.s - fa.s) * t;
+      const l = fa.l + (fb.l - fa.l) * t;
+      const a = from[3] + aRange * t;
+      const [r, g, b2] = hslToRgb({ h, s, l });
+      pixels[i] = r;
+      pixels[i + 1] = g;
+      pixels[i + 2] = b2;
+      pixels[i + 3] = Math.round(a);
     }
   }
   return { x: rx, y: ry, w: rx1 - rx, h: ry1 - ry };

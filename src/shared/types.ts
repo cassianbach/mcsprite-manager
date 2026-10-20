@@ -64,19 +64,35 @@ export interface ProjectListEntry {
 
 export type TextureSource = 'vanilla' | 'user' | 'imported';
 
+/** Identifier for which sibling texture map (if any) the active paint
+ * tools operate on. `'diffuse'` means the standard colour/albedo layer. */
+export type TextureMapKind = 'diffuse' | 'heightmap' | 'specular';
+
 export interface HistoryEntry {
-  /** ImageData snapshot before the change (cloned). */
+  /** Diffuse ImageData snapshot before the change (cloned). */
   before: Uint8ClampedArray;
-  /** ImageData snapshot after the change (cloned). */
+  /** Diffuse ImageData snapshot after the change (cloned). */
   after: Uint8ClampedArray;
-  /** Dirty rect in texture pixel coords. */
+  /** Heightmap snapshot before the change (cloned), or null if unchanged. */
+  heightmapBefore: Uint8ClampedArray | null;
+  /** Heightmap snapshot after the change (cloned), or null if unchanged. */
+  heightmapAfter: Uint8ClampedArray | null;
+  /** Specular snapshot before the change (cloned), or null if unchanged. */
+  specularBefore: Uint8ClampedArray | null;
+  /** Specular snapshot after the change (cloned), or null if unchanged. */
+  specularAfter: Uint8ClampedArray | null;
+  /** Dirty rect in texture pixel coords (same across all maps). */
   rect: { x: number; y: number; w: number; h: number };
-  /** Frame index affected. */
+  /** Frame index affected (heightmap/specular frame indices mirror diffuse). */
   frameIndex: number;
 }
 
 export interface Frame {
   pixels: Uint8ClampedArray; // length = width*height*4
+  /** Optional heightmap (same dimensions as pixels). null when not present. */
+  heightmap?: Uint8ClampedArray | null;
+  /** Optional specular (same dimensions as pixels). null when not present. */
+  specular?: Uint8ClampedArray | null;
   tickDuration: number;       // 1 = 50ms in MC
 }
 
@@ -181,6 +197,29 @@ export interface TextureMetaInfo {
   frameCount: number;
   frameHeight: number;
   animation?: McAnimationMeta;
+  /** Source path of the heightmap sibling (vanilla path, e.g. "block/iron_block_heightmap"). */
+  heightmapPath?: string;
+  /** Source path of the specular sibling (vanilla path, e.g. "block/iron_block_specular"). */
+  specularPath?: string;
+}
+
+export interface LoadedTexture {
+  textureId: string;
+  width: number;
+  height: number;
+  pixels: Uint8ClampedArray;
+  base: Uint8ClampedArray;
+  modified: boolean;
+  source: 'vanilla' | 'user' | 'imported';
+  path: string;
+  name: string;
+  frameCount: number;
+  frameHeight: number;
+  animation?: AnimationStrip;
+  heightmapFrames?: (Uint8ClampedArray | null)[] | null;
+  specularFrames?: (Uint8ClampedArray | null)[] | null;
+  heightmapPath?: string;
+  specularPath?: string;
 }
 
 export interface TextureDetailed extends TextureMetaInfo {
@@ -425,6 +464,8 @@ export const IPC = {
     load: 'textures:load',
     save: 'textures:save',
     savePixels: 'textures:savePixels',
+    importMap: 'textures:importMap',
+    createBlankMap: 'textures:createBlankMap',
     saveFull: 'textures:saveFull',
     readVanillaIndex: 'textures:readVanillaIndex',
     readVanillaPng: 'textures:readVanillaPng',

@@ -163,8 +163,9 @@ const api = {
       projectId: string,
       textureId: string,
       defaultName: string,
+      opts?: { withGrid?: boolean; gridColor?: [number, number, number, number]; gridScale?: number },
     ): Promise<{ ok: boolean; cancelled?: boolean; path?: string; textureCount: number }> =>
-      ipcRenderer.invoke(IPC.io.exportPng, projectId, textureId, defaultName),
+      ipcRenderer.invoke(IPC.io.exportPng, projectId, textureId, defaultName, opts),
     exportList: (projectId: string): Promise<TextureDetailed[]> =>
       ipcRenderer.invoke(IPC.io.exportList, projectId),
     importZipOpen: (projectId: string): Promise<{

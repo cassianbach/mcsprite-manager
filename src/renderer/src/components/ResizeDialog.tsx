@@ -1,5 +1,6 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { rescalePixels, type RescaleMode } from '../lib/canvas';
+import { computeContentBounds } from '../lib/print';
 import { Button } from './Button';
 import './ResizeDialog.css';
 
@@ -19,6 +20,17 @@ export function ResizeDialog({ pixels, width, height, onApply, onClose }: Props)
   const [mode, setMode] = useState<RescaleMode>('nearest');
   const [keepAspect, setKeepAspect] = useState(true);
   const previewRef = useRef<HTMLCanvasElement>(null);
+
+  const bounds = useMemo(() => computeContentBounds(pixels, width, height), [pixels, width, height]);
+
+  const projected = useMemo(() => {
+    const sx = width > 0 ? newW / width : 1;
+    const sy = height > 0 ? newH / height : 1;
+    return {
+      w: Math.max(1, Math.round(bounds.contentWidth * sx)),
+      h: Math.max(1, Math.round(bounds.contentHeight * sy)),
+    };
+  }, [bounds, width, height, newW, newH]);
 
   useEffect(() => {
     const cvs = previewRef.current;
@@ -133,6 +145,17 @@ export function ResizeDialog({ pixels, width, height, onApply, onClose }: Props)
             Bilinear
             <div style={{ fontSize: 10, opacity: 0.7, marginTop: 2 }}>Smooth</div>
           </button>
+        </div>
+
+        <div className="resize-print">
+          <div style={{ fontSize: 11, fontWeight: 600, marginBottom: 4 }}>Content size</div>
+          <div style={{ fontSize: 11, color: 'var(--fg-3)' }}>
+            {bounds.empty
+              ? 'No opaque pixels (texture is empty).'
+              : newW !== width || newH !== height
+                ? `${bounds.contentWidth} × ${bounds.contentHeight} px → ${projected.w} × ${projected.h} px (without empty pixels)`
+                : `${bounds.contentWidth} × ${bounds.contentHeight} px (without empty pixels)`}
+          </div>
         </div>
 
         <div className="resize-preview">

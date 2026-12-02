@@ -354,6 +354,17 @@ export interface ExportResult {
   textureCount: number;
 }
 
+/** Options for exporting a single texture as PNG (e.g. overlay the pixel grid). */
+export interface PngExportOptions {
+  /** Draw a 1px grid overlay on every pixel boundary. */
+  withGrid?: boolean;
+  /** Grid line color as [r, g, b, a] with a in 0..255. */
+  gridColor?: [number, number, number, number];
+  /** Upscale factor applied before drawing the grid (nearest-neighbour), so each
+   *  original pixel becomes a block and grid lines sit between blocks. */
+  gridScale?: number;
+}
+
 export interface ImportZipOpenResult {
   cancelled?: boolean;
   sessionId?: string;

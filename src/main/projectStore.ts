@@ -17,6 +17,7 @@ import type {
   ImportResult,
   ExportResult,
   AddTextureResult,
+  PngExportOptions,
 } from '../shared/types';
 import { packFormatForVersion } from '../shared/types';
 import type { StudioFile, SkyStudioData, SkyLayer } from '../shared/types';
@@ -904,6 +905,54 @@ export function encodeStudioPng(
   }
   return Buffer.from(PNG.sync.write(png));
 }
+
+/** Overlay a pixel grid on a stored PNG buffer. The texture is first upscaled
+ *  (nearest-neighbour) by `gridScale` so each original pixel becomes a block and
+ *  the 1px grid lines sit between blocks instead of covering them. Returns a new
+ *  PNG buffer (colorType 6 / RGBA). */
+export function overlayPixelGrid(buf: Buffer, opts?: PngExportOptions): Buffer {
+  const src = PNG.sync.read(buf);
+  const scale = Math.max(1, Math.round(opts?.gridScale ?? 32));
+  const [r, g, b, a] = opts?.gridColor ?? [0, 0, 0, 220];
+
+  const w = src.width * scale;
+  const h = src.height * scale;
+  const out = new PNG({ width: w, height: h, colorType: 6 });
+
+  // Nearest-neighbour upscale so pixel art stays crisp and blocky.
+  for (let y = 0; y < h; y++) {
+    const sy = Math.min(src.height - 1, Math.floor(y / scale));
+    for (let x = 0; x < w; x++) {
+      const sx = Math.min(src.width - 1, Math.floor(x / scale));
+      const si = (sy * src.width + sx) * 4;
+      const di = (y * w + x) * 4;
+      out.data[di] = src.data[si];
+      out.data[di + 1] = src.data[si + 1];
+      out.data[di + 2] = src.data[si + 2];
+      out.data[di + 3] = src.data[si + 3];
+    }
+  }
+
+  // Draw 1px grid lines at the original pixel boundaries (blended over the
+  // blocks, leaving the block interiors untouched).
+  const asrc = a / 255;
+  const blend = (di: number): void => {
+    out.data[di] = Math.round(r * asrc + out.data[di] * (1 - asrc));
+    out.data[di + 1] = Math.round(g * asrc + out.data[di + 1] * (1 - asrc));
+    out.data[di + 2] = Math.round(b * asrc + out.data[di + 2] * (1 - asrc));
+  };
+  for (let k = 0; k <= src.width; k++) {
+    const x = Math.min(k * scale, w - 1);
+    for (let y = 0; y < h; y++) blend((y * w + x) * 4);
+  }
+  for (let k = 0; k <= src.height; k++) {
+    const y = Math.min(k * scale, h - 1);
+    for (let x = 0; x < w; x++) blend((y * w + x) * 4);
+  }
+
+  return PNG.sync.write(out);
+}
+
 
 /**
  * Render a Skyboxify .properties text body for one sky layer (1-indexed).

@@ -16,6 +16,7 @@ import type {
   CollabHostInfo,
   UpdateInfo,
   LoadedTexture,
+  PngExportOptions,
 } from '../shared/types';
 import type { ImportSession } from './projectStore';
 import {
@@ -43,6 +44,7 @@ import {
   encodeStudioPng,
   importTextureMap,
   createBlankMap,
+  overlayPixelGrid,
 } from './projectStore';
 import * as userLibrary from './userLibrary';
 import * as auth from './auth';
@@ -322,7 +324,13 @@ function registerIpc(): void {
 
   ipcMain.handle(
     IPC.io.exportPng,
-    async (_e, projectId: string, textureId: string, defaultName: string): Promise<ExportResult> => {
+    async (
+      _e,
+      projectId: string,
+      textureId: string,
+      defaultName: string,
+      opts?: PngExportOptions,
+    ): Promise<ExportResult> => {
       const pngPath = join(app.getPath('userData'), 'projects', projectId, 'textures', `${textureId}.png`);
       if (!existsSync(pngPath)) {
         return { ok: false, textureCount: 0 };
@@ -335,7 +343,8 @@ function registerIpc(): void {
       if (result.canceled || !result.filePath) {
         return { ok: false, cancelled: true, textureCount: 0 };
       }
-      const buf = await fs.readFile(pngPath);
+      const raw = await fs.readFile(pngPath);
+      const buf = opts?.withGrid ? overlayPixelGrid(raw, opts) : raw;
       await fs.writeFile(result.filePath, buf);
       return { ok: true, path: result.filePath, textureCount: 1 };
     },

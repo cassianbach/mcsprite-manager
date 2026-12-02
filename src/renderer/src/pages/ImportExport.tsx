@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
 import { Button } from '../components/Button';
+import { hexToTuple } from '../lib/canvas';
 import type { TextureDetailed, ImportTexturePreview } from '@shared/types';
 import { MC_VERSIONS } from '@shared/types';
 import './ImportExport.css';
@@ -25,6 +26,9 @@ export function ImportExport(): JSX.Element {
 
   const [selectedPng, setSelectedPng] = useState<string>('');
   const [pngMsg, setPngMsg] = useState<string>('');
+  const [withGrid, setWithGrid] = useState(false);
+  const [gridScale, setGridScale] = useState(32);
+  const [gridColor, setGridColor] = useState('#000000');
 
   const [previews, setPreviews] = useState<ImportTexturePreview[]>([]);
   const [sessionId, setSessionId] = useState<string>('');
@@ -85,7 +89,11 @@ export function ImportExport(): JSX.Element {
     const tex = list.find((t) => t.id === selectedPng);
     if (!tex) return;
     try {
-      const res = await window.api.io.exportPng(projectId, tex.id, tex.name);
+      const res = await window.api.io.exportPng(projectId, tex.id, tex.name, {
+        withGrid,
+        gridScale,
+        gridColor: hexToTuple(gridColor),
+      });
       if (res.cancelled) setPngMsg('Export cancelled.');
       else if (res.ok) setPngMsg(`Saved ${res.path}`);
       else setPngMsg('Export failed.');
@@ -246,6 +254,37 @@ export function ImportExport(): JSX.Element {
           </Button>
           {pngMsg && <span className="ie-msg">{pngMsg}</span>}
         </div>
+        <div className="ie-row">
+          <label className="ie-check">
+            <input
+              type="checkbox"
+              checked={withGrid}
+              onChange={(e) => setWithGrid(e.target.checked)}
+            />
+            Include pixel grid
+          </label>
+        </div>
+        {withGrid && (
+          <div className="ie-row">
+            <label className="ie-label">Grid scale</label>
+            <select className="ie-select small" value={gridScale} onChange={(e) => setGridScale(Number(e.target.value))}>
+              {[4, 8, 16, 32].map((s) => (
+                <option key={s} value={s}>
+                  {s}×
+                </option>
+              ))}
+            </select>
+            <label className="ie-label" style={{ marginLeft: 8 }}>
+              Line colour
+            </label>
+            <input
+              type="color"
+              value={gridColor}
+              onChange={(e) => setGridColor(e.target.value)}
+              style={{ width: 36, height: 26, padding: 0, border: '1px solid var(--line)', borderRadius: 4, background: 'transparent' }}
+            />
+          </div>
+        )}
       </section>
 
       <section className="panel ie-panel">
